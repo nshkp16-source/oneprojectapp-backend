@@ -27,6 +27,9 @@ import { resolveNotificationTarget, sendOverdueVerificationReminders, sendWorkCe
 import { createLoginLockout } from './loginLockout.js';
 import { checkProjectAccess } from './projectAccess.js';
 import { escapeEmailHtml, registerSupportContactRoute } from './supportContactRoutes.js';
+import { createR2Storage, destroyStoredAsset, makeR2AssetId, normalizeR2SignedUrls, parseR2AssetId, parseR2Reference } from './r2Storage.js';
+import { uploadStoredFile } from './fileStorage.js';
+import { resolveStoredFileResponses } from './storageResponse.js';
 
 const { v4: uuidv4 } = pkg;
 const app = express();
@@ -54,6 +57,18 @@ cloudinary.config({
   api_key:    process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
+const r2Storage = createR2Storage();
+
+app.use((req, res, next) => {
+  if (req.body) {
+    req.body = normalizeR2SignedUrls(req.body, {
+      accountId: process.env.R2_ACCOUNT_ID,
+      bucket: process.env.R2_BUCKET,
+    });
+  }
+  next();
+});
+app.use(resolveStoredFileResponses(r2Storage));
 
 // ─── Multer ───────────────────────────────────────────────────────────────────
 // Files are held in memory while they are uploaded, so the limit protects the server when many users upload at once.
@@ -105,14 +120,24 @@ function uploadToCloudinary(buffer, folder, resourceType = 'auto') {
   });
 }
 
-function scheduleCloudinaryUpload(buffer, _originalName, folder) {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(
-      { folder, resource_type: 'auto', public_id: `${Date.now()}_${uuidv4()}` },
-      (err, result) => (err ? reject(err) : resolve(result))
-    );
-    Readable.from(buffer).pipe(stream);
-  });
+function scheduleCloudinaryUpload(buffer, _originalName, folder, mimetype) {
+  return uploadStoredFile(
+    { buffer, originalname: _originalName, mimetype },
+    folder,
+    { r2Storage, uploadToCloudinary }
+  );
+}
+
+function scheduleStoredUpload(file, folder) {
+  return uploadStoredFile(file, folder, { r2Storage, uploadToCloudinary });
+}
+
+async function getStoredFileBytes(reference) {
+  const key = parseR2Reference(reference);
+  if (key) return r2Storage.getBuffer(key);
+  const response = await fetch(reference, { redirect: 'follow' });
+  if (!response.ok) throw new Error('Stored file could not be reached.');
+  return Buffer.from(await response.arrayBuffer());
 }
 
 // ─── JWT middleware ───────────────────────────────────────────────────────────
@@ -766,9 +791,7 @@ async function embedImageFromSource(pdfDoc, source) {
 async function hashRemoteFile(url) {
   try {
     if (!url) return null;
-    const r = await fetch(url, { redirect: 'follow' });
-    if (!r.ok) return null;
-    return crypto.createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex');
+    return crypto.createHash('sha256').update(await getStoredFileBytes(url)).digest('hex');
   } catch { return null; }
 }
 
@@ -2317,7 +2340,12 @@ async function processProjectAssetCleanup() {
     let failed = false;
     for (const resourceType of ['image', 'video', 'raw']) {
       try {
-        const result = await cloudinary.uploader.destroy(asset.public_id, { resource_type: resourceType });
+        const result = await destroyStoredAsset({
+          id: asset.public_id,
+          resourceType,
+          r2Storage,
+          cloudinary,
+        });
         if (result.result === 'ok') {
           deleted = true;
           break;
@@ -2818,6 +2846,8 @@ app.post('/chat/messages', authenticateToken, async (req, res) => {
       if (replyCheck.rows.length) resolvedReplyId = replyCheck.rows[0].id;
     }
 
+    const attachmentKey = parseR2Reference(attachmentUrl);
+    const attachmentPublicId = attachmentKey ? makeR2AssetId(attachmentKey) : null;
     const { rows } = await pool.query(
       `INSERT INTO project_chat_messages
          (project_id,
@@ -2825,9 +2855,9 @@ app.post('/chat/messages', authenticateToken, async (req, res) => {
           recipient_role, recipient_id, recipient_email,
           reply_to_message_id,
           is_group, content,
-          attachment_url, attachment_name, attachment_mime,
+          attachment_url, attachment_public_id, attachment_name, attachment_mime,
           delivered)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, false)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, false)
        RETURNING *`,
       [
         projectId,
@@ -2838,6 +2868,7 @@ app.post('/chat/messages', authenticateToken, async (req, res) => {
         resolvedReplyId,
         isGroupChat, contentText,
         attachmentUrl  || null,
+        attachmentPublicId,
         attachmentName || null,
         attachmentMime || null,
       ]
@@ -2956,7 +2987,7 @@ app.delete('/chat/messages/:messageId', authenticateToken, async (req, res) => {
     if (!hasAccess) return res.status(403).json({ success: false, error: 'Access denied' });
 
     const { rows } = await pool.query(
-      `SELECT sender_id, sender_role, attachment_url FROM project_chat_messages
+      `SELECT sender_id, sender_role, attachment_url, attachment_public_id FROM project_chat_messages
        WHERE id = $1 AND project_id = $2`,
       [messageId, projectId]
     );
@@ -2969,10 +3000,21 @@ app.delete('/chat/messages/:messageId', authenticateToken, async (req, res) => {
 
     await pool.query(
       `UPDATE project_chat_messages
-       SET content = '', attachment_url = NULL, attachment_name = NULL, attachment_mime = NULL
+       SET content = '', attachment_url = NULL, attachment_public_id = NULL, attachment_name = NULL, attachment_mime = NULL
        WHERE id = $1`,
       [messageId]
     );
+
+    const r2AssetId = parseR2AssetId(msg.attachment_public_id)
+      ? msg.attachment_public_id
+      : parseR2Reference(msg.attachment_url) ? msg.attachment_url : null;
+    if (r2AssetId) {
+      try {
+        await destroyStoredAsset({ id: r2AssetId, r2Storage, cloudinary });
+      } catch (cleanupError) {
+        console.error('[DELETE /chat/messages/:messageId] R2 attachment cleanup failed:', cleanupError);
+      }
+    }
 
     res.json({ success: true, message: 'Message deleted' });
   } catch (err) {
@@ -3008,13 +3050,8 @@ app.post('/api/upload-attachment', authenticateToken, upload.single('attachment'
       return res.status(400).json({ error: 'No file uploaded' });
     }
     console.log('[POST /api/upload-attachment] File received:', {name: req.file.originalname, mime: req.file.mimetype, size: req.file.size});
-    const resourceType = req.file.mimetype?.startsWith('image/') ? 'image'
-      : req.file.mimetype?.startsWith('video/') ? 'video'
-      : req.file.mimetype?.startsWith('audio/') ? 'video'
-      : 'raw';
-    console.log('[POST /api/upload-attachment] resourceType:', resourceType);
-    const result = await uploadToCloudinary(req.file.buffer, 'oneprojectapp/attachments', resourceType);
-    console.log('[POST /api/upload-attachment] Cloudinary response:', {url: result.secure_url});
+    const result = await scheduleStoredUpload(req.file, 'oneprojectapp/attachments');
+    console.log('[POST /api/upload-attachment] Stored file:', {provider: result.public_id?.startsWith('r2:') ? 'r2' : 'cloudinary'});
     res.json({ success: true, url: result.secure_url, name: req.file.originalname, mime: req.file.mimetype });
   } catch (err) {
     console.error('Attachment upload error:', err);
@@ -3934,7 +3971,7 @@ for (const prefix of ['/notifications', '/api/notifications']) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  ADD RECORD
 //  Order of work: cheap checks first, permanent actions (upload, insert) last.
-//  Every file sent to Cloudinary is tracked, so it is removed again if a later
+//  Every file sent to storage is tracked, so it is removed again if a later
 //  step fails. Nothing is left behind by a rejected request.
 // ─────────────────────────────────────────────────────────────────────────────
 const RECORD_MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -3996,23 +4033,29 @@ function safeFileName(name) {
 }
 
 function uploadRecordFile(file, folder, publicId) {
-  return new Promise((resolve, reject) => {
-    const opts = { folder, resource_type: 'auto' };
-    if (publicId) opts.public_id = publicId;
-    const stream = cloudinary.uploader.upload_stream(opts, (err, result) => (err ? reject(err) : resolve(result)));
-    Readable.from(file.buffer).pipe(stream);
-  });
+  return scheduleStoredUpload({
+    ...file,
+    originalname: file.originalname || publicId || 'record-file',
+  }, folder);
 }
 
 async function removeUploadedRecordFiles(uploaded) {
-  await Promise.all(uploaded.map(u =>
-    cloudinary.uploader.destroy(u.public_id, { resource_type: u.resource_type || 'image' })
-      .catch(err => console.error('[add-record] cleanup failed for', u.public_id, err.message))
-  ));
+  await Promise.all(uploaded.map(async (asset) => {
+    try {
+      await destroyStoredAsset({
+        id: asset.public_id,
+        resourceType: asset.resource_type || 'image',
+        r2Storage,
+        cloudinary,
+      });
+    } catch (err) {
+      console.error('[add-record] cleanup failed for', asset.public_id, err.message);
+    }
+  }));
 }
 
 async function handleAddRecord(req, res) {
-  const uploaded = [];   // everything sent to Cloudinary, so it can be undone
+  const uploaded = [];   // every newly stored file, so it can be undone
   let client = null;
   try {
     const { user_id: userId, role } = req.user;
@@ -4159,7 +4202,7 @@ async function handleAddRecord(req, res) {
       }
       console.log('[add-record] ✅ Official PDF and supporting files uploaded');
     } catch (uploadErr) {
-      console.error('[add-record] ❌ Cloudinary upload error:', uploadErr);
+      console.error('[add-record] ❌ File storage upload error:', uploadErr);
       await removeUploadedRecordFiles(uploaded);
       return fail(500, 'File upload failed. Please try again.');
     }
@@ -4809,15 +4852,13 @@ app.post('/api/record-signoff', authenticateToken, requireProjectLifecycleWrite,
     if (outcome === 'clear') {
       const recordUrl = record.stamped_doc_url || record.file_path;
       if (!recordUrl) throw reject(400, 'This record has no PDF to sign.');
-      let remote;
+      let recordBytes;
       try {
-        remote = await fetch(recordUrl, { redirect: 'follow' });
+        recordBytes = await getStoredFileBytes(recordUrl);
       } catch (fetchError) {
         console.error('[record-signoff] record PDF fetch failed:', fetchError.message);
         throw reject(502, 'The record PDF could not be opened for signing. Try again.');
       }
-      if (!remote.ok) throw reject(502, 'The record PDF could not be opened for signing. Try again.');
-      let recordBytes = Buffer.from(await remote.arrayBuffer());
       if (recordBytes.subarray(0, 5).toString('latin1') !== '%PDF-') {
         throw reject(400, 'The record file is not a valid PDF and cannot be signed.');
       }
@@ -5396,7 +5437,12 @@ function arretCloudinaryType(mime) {
 }
 async function destroyArretFiles(files) {
   await Promise.all((files || []).filter(f => f && f.public_id).map(f =>
-    cloudinary.uploader.destroy(f.public_id, { resource_type: arretCloudinaryType(f.file_mime || f.mime) }).catch(() => {})));
+    destroyStoredAsset({
+      id: f.public_id,
+      resourceType: arretCloudinaryType(f.file_mime || f.mime),
+      r2Storage,
+      cloudinary,
+    }).catch(err => console.error('[arret cleanup] could not remove file', f.public_id, err.message))));
 }
 
 app.get('/api/arrets', authenticateToken, async (req, res) => {
@@ -5515,7 +5561,7 @@ app.post('/api/arrets', authenticateToken, arretUpload, requireProjectLifecycleW
 
       for (const file of req.files || []) {
         const uploaded = await scheduleCloudinaryUpload(
-          file.buffer, file.originalname, 'oneproject/arrets'
+          file.buffer, file.originalname, 'oneproject/arrets', file.mimetype
         );
         const attachment = {
           arret_id: arret.id,
@@ -5552,7 +5598,7 @@ app.post('/api/arrets', authenticateToken, arretUpload, requireProjectLifecycleW
       return res.status(201).json({ success: true, arret: { ...decorateArret(arret, req.user), attachments }, message: 'Arret saved.' });
     } catch (err) {
       await client.query('ROLLBACK');
-      destroyArretFiles(uploadedArretFiles);   // files already sent to Cloudinary would otherwise be orphaned
+      destroyArretFiles(uploadedArretFiles);   // files already stored would otherwise be orphaned
       console.error('POST /api/arrets transaction error:', err);
       return res.status(500).json({ success: false, message: 'Failed to save arret.' });
     } finally {
@@ -6134,13 +6180,7 @@ app.post('/api/review-record', authenticateToken, upload.single('attachment'), r
         await registerStamp(pool, { stampId: rvStampId, projectId: Number(projectId), table, recordId: Number(recordId), kind: 'review', userId: reviewerId, role: reviewerRole,
           name: rvProfile.name, position: rvProfile.position, company: rvProfile.company, label: 'APPROVED', tz: rvTz,
           fileHash: crypto.createHash('sha256').update(rvStamped.bytes).digest('hex'), signedAt: new Date() });
-        const r = await new Promise((resolve, reject) => {
-          const stream = cloudinary.uploader.upload_stream(
-            { folder: 'oneproject/records', resource_type: 'auto', public_id: `${Date.now()}-${req.file.originalname.replace(/\s+/g, '-')}` },
-            (err, result) => err ? reject(err) : resolve(result)
-          );
-          Readable.from(req.file.buffer).pipe(stream);
-        });
+        const r = await scheduleStoredUpload(req.file, 'oneproject/records');
         stampedDocUrl = r.secure_url;
         stampedAttachmentId = r.public_id;
         stampApplied = true;
@@ -7325,8 +7365,18 @@ async function sendMeetingInvitations(meeting, invitees, baseUrl) {
 }
 
 async function destroyUploadedMeetingFiles(files) {
-  await Promise.all(files.map(file =>
-    cloudinary.uploader.destroy(file.public_id, { resource_type: file.resource_type || 'image' }).catch(() => {})));
+  await Promise.all(files.map(async (file) => {
+    try {
+      await destroyStoredAsset({
+        id: file.public_id,
+        resourceType: file.resource_type || 'image',
+        r2Storage,
+        cloudinary,
+      });
+    } catch (err) {
+      console.error('[meeting cleanup] could not remove uploaded file', file.public_id, err.message);
+    }
+  }));
 }
 
 // Participants in a clear order: Client, Consultant, Contractor, then external guests.
@@ -7804,7 +7854,7 @@ app.post('/api/meetings', authenticateToken, meetingAttachmentsMiddleware, requi
     const participantNames = participantDetails.map(person => person.name).join('\n');
     const attachmentRecords = [];
     for (const file of req.files || []) {
-      const result = await uploadToCloudinary(file.buffer, 'meeting_attachments');
+      const result = await scheduleStoredUpload(file, 'meeting_attachments');
       uploaded.push({ public_id: result.public_id, resource_type: result.resource_type });
       attachmentRecords.push({ name: file.originalname, url: result.secure_url, public_id: result.public_id });
     }
@@ -7926,7 +7976,7 @@ app.put('/api/meetings/:id', authenticateToken, meetingAttachmentsMiddleware, re
     const meeting = { ...rows[0], project_name: project.name, project_reference: project.contract_reference };
     const invitees = m.is_draft ? [] : await createMeetingRsvps(client, meeting, participantDetails);
     for (const file of req.files || []) {
-      const result = await uploadToCloudinary(file.buffer, 'meeting_attachments');
+      const result = await scheduleStoredUpload(file, 'meeting_attachments');
       uploaded.push({ public_id: result.public_id, resource_type: result.resource_type });
       await client.query('INSERT INTO meeting_attachments (meeting_id,name,url,public_id) VALUES ($1,$2,$3,$4)', [req.params.id,file.originalname,result.secure_url,result.public_id]);
     }
@@ -8053,7 +8103,11 @@ async function saveMeetingMinutePdf(req, res, replaceExisting) {
     meeting.project_name = projectRows[0]?.name || null;
     meeting.project_reference = projectRows[0]?.contract_reference || null;
     const mergedPdf = await buildMergedMeetingReportPdf(meeting, referenceRows, req.file.buffer);
-    uploadedPdf = await uploadToCloudinary(mergedPdf, 'meeting_attachments', 'raw');
+    uploadedPdf = await scheduleStoredUpload({
+      buffer: mergedPdf,
+      originalname: `meeting-${meetingId}-report.pdf`,
+      mimetype: 'application/pdf',
+    }, 'meeting_attachments');
 
     const audit = (await getMeetingColumns()).reportAudit;
     client = await pool.connect();
@@ -8088,7 +8142,9 @@ async function saveMeetingMinutePdf(req, res, replaceExisting) {
       await insertNotificationRecipients(client, notificationRows[0].id, recipients);
     }
     await client.query('COMMIT');
-    if (oldAttachment?.public_id) await cloudinary.uploader.destroy(oldAttachment.public_id, { resource_type: 'raw' }).catch(() => {});
+    if (oldAttachment?.public_id) await destroyStoredAsset({
+      id: oldAttachment.public_id, resourceType: 'raw', r2Storage, cloudinary,
+    }).catch((err) => console.error('[meeting report cleanup] could not remove old file:', err.message));
     minute.attachments = [{ id: minute.id, name: reportName, url: uploadedPdf.secure_url }];
     minute.uploaded_at = minute.report_uploaded_at || new Date().toISOString();
     minute.uploaded_by_name = labels.get(meetingActorKey(req.user.role, req.user.user_id)) || null;
@@ -8096,7 +8152,9 @@ async function saveMeetingMinutePdf(req, res, replaceExisting) {
     return res.status(existingMinute ? 200 : 201).json({ minute });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
-    if (uploadedPdf?.public_id) await cloudinary.uploader.destroy(uploadedPdf.public_id, { resource_type: 'raw' }).catch(() => {});
+    if (uploadedPdf?.public_id) await destroyStoredAsset({
+      id: uploadedPdf.public_id, resourceType: 'raw', r2Storage, cloudinary,
+    }).catch((cleanupError) => console.error('[meeting report cleanup] could not remove failed upload:', cleanupError.message));
     console.error('Meeting report save error:', err);
     return res.status(500).json({ error: 'Failed to save the meeting report PDF' });
   } finally {
@@ -8289,16 +8347,16 @@ app.post('/api/save-schedule', authenticateToken, upload.any(), requireProjectLi
     for (const { realId, tempId } of needsAttachment) {
       const file = fileMap[tempId]; if (!file) continue;
       try {
-        const cdResult = await scheduleCloudinaryUpload(file.buffer, file.originalname, `oneprojectapp/schedules/${projectId}/milestones`);
+        const cdResult = await scheduleCloudinaryUpload(file.buffer, file.originalname, `oneprojectapp/schedules/${projectId}/milestones`, file.mimetype);
         await client.query(`INSERT INTO milestone_attachments (milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (cloudinary_public_id) DO NOTHING`, [realId,file.originalname,file.size,file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);
-      } catch (cdErr) { console.error('[save-schedule] Cloudinary upload failed for milestone', realId, cdErr); }
+      } catch (cdErr) { console.error('[save-schedule] file storage upload failed for milestone', realId, cdErr); }
     }
     for (const { realId, tempId } of addlNeedsAttachment) {
       const file = fileMap[tempId]; if (!file) continue;
       try {
-        const cdResult = await scheduleCloudinaryUpload(file.buffer, file.originalname, `oneprojectapp/schedules/${projectId}/additional`);
+        const cdResult = await scheduleCloudinaryUpload(file.buffer, file.originalname, `oneprojectapp/schedules/${projectId}/additional`, file.mimetype);
         await client.query(`INSERT INTO additional_milestone_attachments (additional_milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (cloudinary_public_id) DO NOTHING`, [realId,file.originalname,file.size,file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);
-      } catch (cdErr) { console.error('[save-schedule] Cloudinary upload failed for additional milestone', realId, cdErr); }
+      } catch (cdErr) { console.error('[save-schedule] file storage upload failed for additional milestone', realId, cdErr); }
     }
     await client.query('COMMIT');
 
@@ -8361,7 +8419,7 @@ app.post('/api/report-progress', authenticateToken, upload.single('attachment'),
     await client.query(`UPDATE milestones SET executed=$1,progress_pct=$2,activity_status='in_progress',updated_at=now() WHERE id=$3`, [newExecuted,newPct.toFixed(2),milestoneId]);
     await client.query(`UPDATE milestone_progress_requests SET status='fulfilled', fulfilled_at=NOW() WHERE baseline_milestone_id=$1 AND status='open'`, [milestoneId]);
     if (req.file) {
-      try { const cdResult=await scheduleCloudinaryUpload(req.file.buffer,req.file.originalname,`oneprojectapp/schedules/${projectId}/progress`); await client.query(`INSERT INTO progress_entry_attachments (progress_entry_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [entryRes.rows[0].id,req.file.originalname,req.file.size,req.file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]); } catch(cdErr){console.error('[report-progress] Attachment upload failed:',cdErr);}
+      try { const cdResult=await scheduleCloudinaryUpload(req.file.buffer,req.file.originalname,`oneprojectapp/schedules/${projectId}/progress`,req.file.mimetype); await client.query(`INSERT INTO progress_entry_attachments (progress_entry_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [entryRes.rows[0].id,req.file.originalname,req.file.size,req.file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]); } catch(cdErr){console.error('[report-progress] Attachment upload failed:',cdErr);}
     }
     await client.query('COMMIT');
     const allEntries=await pool.query(`SELECT report_date AS date,qty_executed AS qty,remarks,cumulative_after_entry AS cumulative FROM milestone_progress_entries WHERE milestone_id=$1 ORDER BY report_date`, [milestoneId]);
@@ -8394,7 +8452,7 @@ app.post('/api/report-additional-progress', authenticateToken, upload.single('at
     const entryRes=await client.query(`INSERT INTO additional_milestone_progress_entries (additional_milestone_id,project_id,report_date,qty_executed,cumulative_after_entry,progress_pct_after_entry,remarks,reported_by_user_id,reported_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (additional_milestone_id,report_date) DO UPDATE SET qty_executed=additional_milestone_progress_entries.qty_executed+EXCLUDED.qty_executed,cumulative_after_entry=EXCLUDED.cumulative_after_entry,progress_pct_after_entry=EXCLUDED.progress_pct_after_entry,remarks=COALESCE(EXCLUDED.remarks,additional_milestone_progress_entries.remarks),reported_by_user_id=EXCLUDED.reported_by_user_id,reported_by_role=EXCLUDED.reported_by_role RETURNING id`,[milestoneId,projectId,reportDate,qty,newExecuted,newPct.toFixed(2),remarks||null,req.user.user_id,req.user.role]);
     await client.query(`UPDATE additional_milestones SET executed=$1,progress_pct=$2,activity_status='in_progress',updated_at=now() WHERE id=$3`,[newExecuted,newPct.toFixed(2),milestoneId]);
     await client.query(`UPDATE milestone_progress_requests SET status='fulfilled', fulfilled_at=NOW() WHERE additional_milestone_id=$1 AND status='open'`, [milestoneId]);
-    if (req.file) { try{const cdResult=await scheduleCloudinaryUpload(req.file.buffer,req.file.originalname,`oneprojectapp/schedules/${projectId}/additional-progress`);await client.query(`INSERT INTO additional_milestone_attachments (additional_milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,[milestoneId,req.file.originalname,req.file.size,req.file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);}catch(cdErr){console.error('[report-additional-progress] Attachment upload failed:',cdErr);} }
+    if (req.file) { try{const cdResult=await scheduleCloudinaryUpload(req.file.buffer,req.file.originalname,`oneprojectapp/schedules/${projectId}/additional-progress`,req.file.mimetype);await client.query(`INSERT INTO additional_milestone_attachments (additional_milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,[milestoneId,req.file.originalname,req.file.size,req.file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);}catch(cdErr){console.error('[report-additional-progress] Attachment upload failed:',cdErr);} }
     await client.query('COMMIT');
     const allEntries=await pool.query(`SELECT report_date AS date,qty_executed AS qty,remarks,cumulative_after_entry AS cumulative FROM additional_milestone_progress_entries WHERE additional_milestone_id=$1 ORDER BY report_date`,[milestoneId]);
     res.json({ success:true,milestone:{id:milestoneId,executed:newExecuted,progress_pct:parseFloat(newPct.toFixed(2)),activity_status:'in_progress',entries:allEntries.rows} });
@@ -8542,7 +8600,7 @@ app.post('/api/save-extension', authenticateToken, upload.any(), requireProjectL
     
     let supportingFile = null;
     if (supportingDoc) {
-      const uploaded = await scheduleCloudinaryUpload(supportingDoc.buffer, supportingDoc.originalname, `oneprojectapp/schedules/${projectId}/extensions`);
+      const uploaded = await scheduleCloudinaryUpload(supportingDoc.buffer, supportingDoc.originalname, `oneprojectapp/schedules/${projectId}/extensions`, supportingDoc.mimetype);
       supportingFile = { name: supportingDoc.originalname, url: uploaded.secure_url || uploaded.url || null, publicId: uploaded.public_id || null, mime: supportingDoc.mimetype || null, size: supportingDoc.size || null };
     }
     const extRes = await client.query(`INSERT INTO schedule_extensions (schedule_id,project_id,extension_days,new_planned_start,new_planned_finish,reason,extension_type,requested_by_user_id,requested_by_role,supporting_file_name,supporting_file_url,supporting_file_public_id,supporting_file_mime,supporting_file_size) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING id`,[scheduleId,projectId,extensionDays,newPlannedStart.toISOString().slice(0,10),newPlannedFinish,reason,extensionType,req.user.user_id,req.user.role,supportingFile?.name||null,supportingFile?.url||null,supportingFile?.publicId||null,supportingFile?.mime||null,supportingFile?.size||null]);
@@ -8556,7 +8614,7 @@ app.post('/api/save-extension', authenticateToken, upload.any(), requireProjectL
         const amRes=await client.query(`INSERT INTO additional_milestones (schedule_id,project_id,schedule_extension_id,title,description,sort_order,planned_start,planned_end,duration_days,float_days,is_critical,weight_pct,quantity,unit,depends_on_baseline,added_by_user_id,added_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,[scheduleId,projectId,extensionId,ms.title,ms.description||null,i,ms.planned_start,ms.planned_end,dur,floatD,floatD===0,0,parseFloat(ms.quantity)||0,ms.unit||null,depBaselineId,req.user.user_id,req.user.role]);
         const additionalId=amRes.rows[0].id;insertedAdditional.push({id:additionalId,index:i});
         const file=fileMap[i];
-        if (file){try{const cdResult=await scheduleCloudinaryUpload(file.buffer,file.originalname,`oneprojectapp/schedules/${projectId}/additional`);await client.query(`INSERT INTO additional_milestone_attachments (additional_milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,[additionalId,file.originalname,file.size,file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);}catch(cdErr){console.error('[save-extension] Cloudinary upload failed for additional milestone',additionalId,cdErr);}}
+        if (file){try{const cdResult=await scheduleCloudinaryUpload(file.buffer,file.originalname,`oneprojectapp/schedules/${projectId}/additional`,file.mimetype);await client.query(`INSERT INTO additional_milestone_attachments (additional_milestone_id,file_name,file_size,mime_type,cloudinary_public_id,cloudinary_url,uploaded_by_user_id,uploaded_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,[additionalId,file.originalname,file.size,file.mimetype,cdResult.public_id,cdResult.secure_url,req.user.user_id,req.user.role]);}catch(cdErr){console.error('[save-extension] file storage upload failed for additional milestone',additionalId,cdErr);}}
       }
     }
     await client.query('COMMIT');
@@ -8609,7 +8667,7 @@ app.patch('/api/schedule-extensions/:extensionId', authenticateToken, upload.sin
     let attachmentSql = '';
     const attachmentValues = [];
     if (req.file) {
-      const uploaded = await scheduleCloudinaryUpload(req.file.buffer, req.file.originalname, `oneprojectapp/schedules/${projectId}/extensions`);
+      const uploaded = await scheduleCloudinaryUpload(req.file.buffer, req.file.originalname, `oneprojectapp/schedules/${projectId}/extensions`, req.file.mimetype);
       attachmentSql = ',supporting_file_name=$5,supporting_file_url=$6,supporting_file_public_id=$7,supporting_file_mime=$8,supporting_file_size=$9';
       attachmentValues.push(req.file.originalname, uploaded.secure_url || uploaded.url || null, uploaded.public_id || null, req.file.mimetype || null, req.file.size || null);
     } else if (removeSupportingDoc) {
@@ -8881,6 +8939,7 @@ const progressModelDeps = {
   pool, authenticateToken, upload, reportUpload: workCenterReportUpload,
   maxUploadBytes: MAX_UPLOAD_BYTES,
   requireProjectLifecycleWrite, scheduleCloudinaryUpload, cloudinary,
+  destroyAsset: (id, resourceType) => destroyStoredAsset({ id, resourceType, r2Storage, cloudinary }),
   isProjectMember: (projectId, userId, role) => userHasProjectAccess(userId, role, projectId),
   wcSide, isWCLeader, sideRoles, flowKey,
   notify: ({ projectId, entityId, entityType, message, actorId, actorRole, recipients }) =>
@@ -9359,7 +9418,7 @@ app.post('/api/work-center', authenticateToken,
         ...(req.files?.linked_file || []),
       ];
       for (const file of attachmentFiles) {
-        const uploaded = await scheduleCloudinaryUpload(file.buffer, file.originalname, 'work_center/attachments');
+        const uploaded = await scheduleCloudinaryUpload(file.buffer, file.originalname, 'work_center/attachments', file.mimetype);
         uploadedAttachmentIds.push({ id: uploaded.public_id, resourceType: uploaded.resource_type || 'raw' });
         await client.query(
           `INSERT INTO card_attachments
@@ -9375,7 +9434,12 @@ app.post('/api/work-center', authenticateToken,
       await client.query('ROLLBACK').catch(() => {});
       for (const uploaded of uploadedAttachmentIds) {
         try {
-          const result = await cloudinary.uploader.destroy(uploaded.id, { resource_type: uploaded.resourceType });
+          const result = await destroyStoredAsset({
+            id: uploaded.id,
+            resourceType: uploaded.resourceType,
+            r2Storage,
+            cloudinary,
+          });
           if (!['ok', 'not found'].includes(result?.result))
             console.error('POST /api/work-center: attachment cleanup failed', uploaded.id, result?.result);
         } catch (cleanupError) {
@@ -9394,7 +9458,11 @@ app.post('/api/work-center', authenticateToken,
 app.put('/api/work-center/:taskId', authenticateToken,
   upload.single('linked_file'), requireProjectLifecycleWrite, async (req, res) => {
   let client;
-  const uploads = createCloudinaryUploadTracker({ scheduleCloudinaryUpload, cloudinary });
+  const uploads = createCloudinaryUploadTracker({
+    scheduleCloudinaryUpload,
+    cloudinary,
+    destroyAsset: (id, resourceType) => destroyStoredAsset({ id, resourceType, r2Storage, cloudinary }),
+  });
   let replacedFileId = null;
   try {
     const { user_id, role } = req.user;
@@ -9509,7 +9577,12 @@ app.put('/api/work-center/:taskId', authenticateToken,
     if (replacedFileId) {
       for (const resourceType of ['raw', 'image', 'video']) {
         try {
-          const removed = await cloudinary.uploader.destroy(replacedFileId, { resource_type: resourceType });
+          const removed = await destroyStoredAsset({
+            id: replacedFileId,
+            resourceType,
+            r2Storage,
+            cloudinary,
+          });
           if (removed?.result === 'ok') break;
         } catch (cleanupError) {
           console.error('PUT /api/work-center/:taskId: could not remove the replaced file', replacedFileId, cleanupError.message);
@@ -10815,9 +10888,11 @@ async function registerDocumentStamp(projectId, docId, req, stamped) {
 
 async function fetchDocumentBytes(url) {
   if (!url) throw new DocFlowError(400, 'This document has no file to stamp.');
-  const r = await fetch(url, { redirect: 'follow' });
-  if (!r.ok) throw new DocFlowError(502, 'The document file could not be reached. Try again in a moment.');
-  return Buffer.from(await r.arrayBuffer());
+  try {
+    return await getStoredFileBytes(url);
+  } catch {
+    throw new DocFlowError(502, 'The document file could not be reached. Try again in a moment.');
+  }
 }
 
 async function uploadDocumentFile(buffer, name, folder) {

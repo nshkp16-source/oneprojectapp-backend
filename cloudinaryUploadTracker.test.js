@@ -64,3 +64,17 @@ test('cleanup logs storage failures without hiding the route error', async () =>
   await tracker.upload(Buffer.from('one'), 'one.jpg', 'test');
   await assert.doesNotReject(tracker.discard());
 });
+
+test('tracker delegates R2 uploads to the provider-aware cleanup function', async () => {
+  const removed = [];
+  const tracker = createCloudinaryUploadTracker({
+    scheduleCloudinaryUpload: async () => ({ public_id: 'r2:reports/file.pdf', resource_type: 'raw' }),
+    destroyAsset: async (id, resourceType) => {
+      removed.push({ id, resourceType });
+      return { result: 'ok' };
+    },
+  });
+  await tracker.upload(Buffer.from('pdf'), 'file.pdf', 'reports');
+  await tracker.discard();
+  assert.deepEqual(removed, [{ id: 'r2:reports/file.pdf', resourceType: 'raw' }]);
+});

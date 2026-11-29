@@ -318,7 +318,7 @@ function registerActivityRoutes(app, deps) {
   async function saveAttachments(db, files, { projectId, entityType, entityId, userId, role }, uploads, retainImmediately = false) {
     const saved = [];
     for (const file of files) {
-      const uploaded = await uploads.upload(file.buffer, file.originalname, 'planning_execution/attachments');
+      const uploaded = await uploads.upload(file.buffer, file.originalname, 'planning_execution/attachments', file.mimetype);
       const row = (await db.query(
         `INSERT INTO card_attachments
            (project_id, entity_type, entity_id, file_name, file_id, file_url, mime_type,
@@ -383,10 +383,12 @@ function registerActivityRoutes(app, deps) {
          WHERE id = $1 AND project_id = $2 AND entity_type = 'planning_activity' AND entity_id = $3`,
         [attachmentId, projectId, activityId])).rows[0];
       if (!attachment) throw new HttpError(404, 'Attachment not found.');
-      if (!deps.cloudinary?.uploader) throw new HttpError(503, 'File storage is unavailable.');
-      const result = await deps.cloudinary.uploader.destroy(attachment.file_id, {
-        resource_type: attachment.resource_type || 'raw',
-      });
+      if (!deps.destroyAsset && !deps.cloudinary?.uploader) throw new HttpError(503, 'File storage is unavailable.');
+      const result = deps.destroyAsset
+        ? await deps.destroyAsset(attachment.file_id, attachment.resource_type || 'raw')
+        : await deps.cloudinary.uploader.destroy(attachment.file_id, {
+          resource_type: attachment.resource_type || 'raw',
+        });
       if (!['ok', 'not found'].includes(result?.result))
         throw new HttpError(502, 'The file could not be removed from storage.');
       await pool.query(`DELETE FROM card_attachments WHERE id = $1`, [attachmentId]);
@@ -746,7 +748,7 @@ function registerActivityRoutes(app, deps) {
 
       let file = null;
       if (req.file) {
-        file = await uploads.upload(req.file.buffer, req.file.originalname, 'planning_execution/plans');
+        file = await uploads.upload(req.file.buffer, req.file.originalname, 'planning_execution/plans', req.file.mimetype);
       }
       const updated = (await client.query(`
         UPDATE planning_execution SET
@@ -830,7 +832,7 @@ function registerActivityRoutes(app, deps) {
       let file = { name: null, id: null, url: null };
       const planFile = legacyFile(req);
       if (planFile) {
-        const up = await uploads.upload(planFile.buffer, planFile.originalname, 'planning_execution/plans');
+        const up = await uploads.upload(planFile.buffer, planFile.originalname, 'planning_execution/plans', planFile.mimetype);
         file = { name: planFile.originalname, id: up.public_id, url: up.secure_url };
       }
 
@@ -996,7 +998,7 @@ function registerActivityRoutes(app, deps) {
       let linkedFile = null;
       const file = legacyFile(req);
       if (file) {
-        linkedFile = await uploads.upload(file.buffer, file.originalname, 'planning_execution/tasks');
+        linkedFile = await uploads.upload(file.buffer, file.originalname, 'planning_execution/tasks', file.mimetype);
       }
       for (let i = 0; i < existing.length; i++) {
         await client.query(
@@ -1252,12 +1254,14 @@ function registerActivityRoutes(app, deps) {
       const cleanupErrors = [];
       const uniqueAssets = [...new Map(assets.filter((asset) => asset.id)
         .map((asset) => [`${asset.id}|${asset.resourceType}`, asset])).values()];
-      if (uniqueAssets.length && !deps.cloudinary?.uploader) {
+      if (uniqueAssets.length && !deps.destroyAsset && !deps.cloudinary?.uploader) {
         cleanupErrors.push('File storage is unavailable.');
       } else {
         for (const asset of uniqueAssets) {
           try {
-            const result = await deps.cloudinary.uploader.destroy(asset.id, { resource_type: asset.resourceType });
+            const result = deps.destroyAsset
+              ? await deps.destroyAsset(asset.id, asset.resourceType)
+              : await deps.cloudinary.uploader.destroy(asset.id, { resource_type: asset.resourceType });
             if (!['ok', 'not found'].includes(result?.result))
               cleanupErrors.push(`Could not remove activity file ${asset.id} from storage.`);
           } catch (error) {
@@ -1446,16 +1450,18 @@ function registerActivityRoutes(app, deps) {
     }
 
     const cleanupWarnings = [];
-    if (assets.length && !deps.cloudinary?.uploader) {
+    if (assets.length && !deps.destroyAsset && !deps.cloudinary?.uploader) {
     console.error(`[task cleanup] storage unavailable for ${assets.length} file(s) after task deletion.`);
     cleanupWarnings.push('Some task files could not be removed from storage.');
-    } else if (committed && deps.cloudinary?.uploader) {
+    } else if (committed && (deps.destroyAsset || deps.cloudinary?.uploader)) {
     const uniqueAssets = [...new Map(
       assets.map((asset) => [`${asset.resource_type}:${asset.file_id}`, asset])
     ).values()];
     await Promise.all(uniqueAssets.map(async (asset) => {
       try {
-        const result = await deps.cloudinary.uploader.destroy(asset.file_id, { resource_type: asset.resource_type });
+        const result = deps.destroyAsset
+          ? await deps.destroyAsset(asset.file_id, asset.resource_type)
+          : await deps.cloudinary.uploader.destroy(asset.file_id, { resource_type: asset.resource_type });
         if (!['ok', 'not found'].includes(result?.result)) {
           console.error('[task cleanup] could not delete', asset.file_id, result?.result || 'unknown result');
           cleanupWarnings.push('Some task files could not be removed from storage.');

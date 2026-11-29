@@ -1,9 +1,9 @@
-export function createCloudinaryUploadTracker({ scheduleCloudinaryUpload, cloudinary }) {
+export function createCloudinaryUploadTracker({ scheduleCloudinaryUpload, cloudinary, destroyAsset }) {
   let pending = [];
 
   return {
-    async upload(buffer, name, folder) {
-      const result = await scheduleCloudinaryUpload(buffer, name, folder);
+    async upload(buffer, name, folder, mimetype) {
+      const result = await scheduleCloudinaryUpload(buffer, name, folder, mimetype);
       if (result?.public_id) {
         pending.push({
           id: result.public_id,
@@ -23,13 +23,15 @@ export function createCloudinaryUploadTracker({ scheduleCloudinaryUpload, cloudi
       const files = pending;
       pending = [];
       if (!files.length) return;
-      if (!cloudinary?.uploader) {
+      if (!destroyAsset && !cloudinary?.uploader) {
         console.error(`[upload cleanup] storage unavailable for ${files.length} uploaded file(s).`);
         return;
       }
       await Promise.all(files.map(async ({ id, resourceType }) => {
         try {
-          const result = await cloudinary.uploader.destroy(id, { resource_type: resourceType });
+          const result = destroyAsset
+            ? await destroyAsset(id, resourceType)
+            : await cloudinary.uploader.destroy(id, { resource_type: resourceType });
           if (!['ok', 'not found'].includes(result?.result))
             console.error('[upload cleanup] could not delete', id, result?.result || 'unknown result');
         } catch (err) {

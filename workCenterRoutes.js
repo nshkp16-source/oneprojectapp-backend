@@ -132,14 +132,16 @@ async function destroyCloudinaryFiles(deps, files) {
     { id: file.file_id, resourceType: file.resource_type || 'raw' },
   ])).values()];
   if (!unique.length) return [];
-  if (!deps.cloudinary?.uploader) {
+  if (!deps.destroyAsset && !deps.cloudinary?.uploader) {
     console.error(`[report cleanup] storage unavailable for ${unique.length} removed report file(s).`);
     return unique.map((file) => file.id);
   }
   const failed = [];
   await Promise.all(unique.map(async ({ id, resourceType }) => {
     try {
-      const result = await deps.cloudinary.uploader.destroy(id, { resource_type: resourceType });
+      const result = deps.destroyAsset
+        ? await deps.destroyAsset(id, resourceType)
+        : await deps.cloudinary.uploader.destroy(id, { resource_type: resourceType });
       if (!['ok', 'not found'].includes(result?.result)) {
         failed.push(id);
         console.error('[report cleanup] could not delete', id, result?.result || 'unknown result');
@@ -520,7 +522,7 @@ function registerReportRoutes(app, deps) {
 
       const attachment = req.files?.attachment?.[0];
       if (attachment) {
-        const up = await uploads.upload(attachment.buffer, attachment.originalname, 'work_center/progress');
+        const up = await uploads.upload(attachment.buffer, attachment.originalname, 'work_center/progress', attachment.mimetype);
         file = { name: attachment.originalname, id: up.public_id, url: up.secure_url };
         entry = (await client.query(
           `UPDATE workspace_work_center_progress
@@ -533,7 +535,7 @@ function registerReportRoutes(app, deps) {
         const supportingFile = supportingFiles[i];
         const metadata = supportingMetadata[i];
         const up = await uploads.upload(
-          supportingFile.buffer, supportingFile.originalname, 'work_center/progress-supporting-attachments');
+          supportingFile.buffer, supportingFile.originalname, 'work_center/progress-supporting-attachments', supportingFile.mimetype);
         await client.query(
           `INSERT INTO work_center_report_attachments
              (report_id, project_id, file_name, file_id, file_url, mime_type,
@@ -547,7 +549,7 @@ function registerReportRoutes(app, deps) {
       for (let i = 0; i < photos.length; i++) {
         const photo = photos[i];
         const meta = photoMeta[i];
-        const up = await uploads.upload(photo.buffer, `report-${entry.id}-photo-${i + 1}`, 'work_center/progress');
+        const up = await uploads.upload(photo.buffer, photo.originalname, 'work_center/progress', photo.mimetype);
         await client.query(
           `INSERT INTO work_center_report_photos
              (report_id, project_id, seq, file_name, file_id, file_url, captured_at, latitude, longitude, accuracy_m, resource_type)
@@ -821,7 +823,8 @@ function registerReportRoutes(app, deps) {
         const previousAttachment = attachmentId
           ? { file_id: attachmentId, resource_type: attachmentResourceType } : null;
         const uploaded = await uploads.upload(
-          req.files.attachment[0].buffer, req.files.attachment[0].originalname, 'work_center/progress');
+          req.files.attachment[0].buffer, req.files.attachment[0].originalname, 'work_center/progress',
+          req.files.attachment[0].mimetype);
         attachmentName = req.files.attachment[0].originalname;
         attachmentId = uploaded.public_id;
         attachmentUrl = uploaded.secure_url;
@@ -859,7 +862,7 @@ function registerReportRoutes(app, deps) {
       let nextPhotoSeq = keptPhotos.reduce((maximum, file) => Math.max(maximum, Number(file.seq) || 0), 0);
       for (let index = 0; index < photos.length; index++) {
         const photo = photos[index], metadata = photoMeta[index];
-        const uploaded = await uploads.upload(photo.buffer, `report-${progressId}-photo-${index + 1}`, 'work_center/progress');
+        const uploaded = await uploads.upload(photo.buffer, photo.originalname, 'work_center/progress', photo.mimetype);
         await client.query(
           `INSERT INTO work_center_report_photos
              (report_id, project_id, seq, file_name, file_id, file_url, captured_at, latitude, longitude, accuracy_m, resource_type)
@@ -869,7 +872,7 @@ function registerReportRoutes(app, deps) {
       }
       for (let index = 0; index < supportingFiles.length; index++) {
         const file = supportingFiles[index], metadata = supportingMetadata[index];
-        const uploaded = await uploads.upload(file.buffer, file.originalname, 'work_center/progress-supporting-attachments');
+        const uploaded = await uploads.upload(file.buffer, file.originalname, 'work_center/progress-supporting-attachments', file.mimetype);
         await client.query(
           `INSERT INTO work_center_report_attachments
              (report_id, project_id, file_name, file_id, file_url, mime_type,
@@ -1637,7 +1640,7 @@ const taskCards = (function () {
         await client.query('BEGIN');
         const saved = [];
         for (const file of req.files) {
-          const uploaded = await uploads.upload(file.buffer, file.originalname, 'work_center/attachments');
+          const uploaded = await uploads.upload(file.buffer, file.originalname, 'work_center/attachments', file.mimetype);
           const attachment = (await client.query(
             `INSERT INTO card_attachments
                (project_id, entity_type, entity_id, file_name, file_id, file_url, mime_type,
@@ -1685,10 +1688,12 @@ const taskCards = (function () {
         if (!attachment) throw new HttpError(404, 'Attachment not found.');
         if (access !== 'leader' && Number(attachment.uploaded_by_id) !== Number(req.user.user_id))
           throw new HttpError(403, 'You can remove only files you uploaded.');
-        if (!cloudinary?.uploader) throw new HttpError(503, 'File storage is unavailable.');
-        const result = await cloudinary.uploader.destroy(attachment.file_id, {
-          resource_type: attachment.resource_type || 'raw',
-        });
+        if (!deps.destroyAsset && !cloudinary?.uploader) throw new HttpError(503, 'File storage is unavailable.');
+        const result = deps.destroyAsset
+          ? await deps.destroyAsset(attachment.file_id, attachment.resource_type || 'raw')
+          : await cloudinary.uploader.destroy(attachment.file_id, {
+            resource_type: attachment.resource_type || 'raw',
+          });
         if (!['ok', 'not found'].includes(result?.result))
           throw new HttpError(502, 'The file could not be removed from storage.');
         await pool.query(`DELETE FROM card_attachments WHERE id = $1`, [attachmentId]);
