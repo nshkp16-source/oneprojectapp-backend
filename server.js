@@ -1265,9 +1265,7 @@ async function composeNoticePdf({ source, uploadedBytes, ctx, queries, slots, pl
 // Built only for approvals. A rejected record is never signed or stamped.
 async function buildRecordWithSignoff({ rec, ctx, slots, stageLabel, decisionLine, stage, placementIn, withSignoffPage = true }) {
   const recUrl = rec.stamped_doc_url || rec.file_path;
-  const remote = await fetch(recUrl, { redirect: 'follow' });
-  if (!remote.ok) throw new Error('The record file is not reachable.');
-  const doc = await PDFDocument.load(Buffer.from(await remote.arrayBuffer()), { ignoreEncryption: true });
+  const doc = await PDFDocument.load(await getStoredFileBytes(recUrl), { ignoreEncryption: true });
 
   // 1) Only if the approver chose a spot: the decision block goes exactly there (never over content by default)
   let placement = null;
@@ -1338,9 +1336,7 @@ async function buildDecisionBundle({ rec, noticeBytes, noticeLabel, recordBytes,
   if (recordBytes) {
     recDoc = await PDFDocument.load(recordBytes);
   } else {
-    const remote = await fetch(recUrl, { redirect: 'follow' });
-    if (!remote.ok) throw new Error('The original record file is not reachable.');
-    recDoc = await PDFDocument.load(Buffer.from(await remote.arrayBuffer()));
+    recDoc = await PDFDocument.load(await getStoredFileBytes(recUrl));
   }
   strip(recordBytes ? 'RECORD + SIGN-OFF' : 'ORIGINAL RECORD', String(rec.title || 'Untitled'), `Added by ${flowRoleLabel(rec.role) || 'Unknown'}, ${flowFormatDate(rec.issued_date, tz)}`);
   (await out.copyPages(recDoc, recDoc.getPageIndices())).forEach(p => out.addPage(p));
@@ -6260,6 +6256,22 @@ app.get('/api/download-file', authenticateToken, async (req, res) => {
     if (rows[0].stamped_doc_url) {
       console.log('Download proxy using stamped_doc_url for record', recordId);
     }
+    const r2Key = parseR2Reference(filePath);
+    if (r2Key) {
+      try {
+        const buffer = await r2Storage.getBuffer(r2Key);
+        const safeName = (filename || r2Key.split('/').pop() || `attachment-${recordId}`)
+          .replace(/[\r\n\\"]/g, '_');
+        res.setHeader('Content-Type', contentTypeFor(safeName));
+        res.setHeader('Content-Disposition', `${disposition === 'inline' ? 'inline' : 'attachment'}; filename="${safeName}"`);
+        res.setHeader('Content-Length', buffer.length);
+        res.setHeader('Cache-Control', 'private, no-store');
+        return res.send(buffer);
+      } catch (storageErr) {
+        console.warn('R2 file fetch failed for record', recordId, storageErr.message);
+        return res.status(502).json({ error: 'File not reachable.' });
+      }
+    }
     if (filePath.startsWith('http')) {
       console.log('Download proxy fetching remote file for record', recordId, filePath);
       try {
@@ -6361,9 +6373,7 @@ app.get('/api/download-record-bundle', authenticateToken, async (req, res) => {
       strip.drawText(`Added by ${row.added_by || 'Unknown'} · ${row.issued_date ? new Date(row.issued_date).toLocaleDateString() : 'Date not recorded'}`, {
         x: 150, y: 25, size: 9, font: labelFont, color: rgb(0.4, 0.45, 0.5), maxWidth: 420
       });
-      const remote = await fetch(filePath, { redirect: 'follow' });
-      if (!remote.ok) return res.status(502).json({ error: 'Official document is not reachable.' });
-      const source = await PDFDocument.load(Buffer.from(await remote.arrayBuffer()));
+      const source = await PDFDocument.load(await getStoredFileBytes(filePath));
       const pages = await output.copyPages(source, source.getPageIndices());
       pages.forEach(page => output.addPage(page));
     }
@@ -6606,10 +6616,21 @@ app.get('/api/open-remote-file', authenticateToken, async (req, res) => {
   const table = resolveTable(recordType);
   if (!table) return res.status(400).send('Invalid recordType');
   try {
-    const { rows } = await pool.query(`SELECT file_path, stamped_doc_url FROM ${table} WHERE id=$1`, [recordId]);
+    const { rows } = await pool.query(`SELECT project_id, file_path, stamped_doc_url FROM ${table} WHERE id=$1`, [recordId]);
     if (!rows.length) return res.status(404).send('Not found');
+    if (!await userHasProjectAccess(req.user.user_id, req.user.role, rows[0].project_id)) {
+      return res.status(403).send('Access denied');
+    }
     const filePath = rows[0].stamped_doc_url || rows[0].file_path;
     if (!filePath) return res.status(404).send('No file available');
+    const r2Key = parseR2Reference(filePath);
+    if (r2Key) {
+      const signedUrl = await r2Storage.signDownload(r2Key, {
+        responseContentDisposition: `inline; filename="${r2Key.split('/').pop().replace(/[\r\n\\"]/g, '_')}"`,
+      });
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.redirect(signedUrl);
+    }
     if (!filePath.startsWith('http')) return res.status(400).send('File is not a remote URL');
     console.log('Open-remote-file redirect for record', recordId, filePath);
     return res.redirect(filePath);
@@ -6882,29 +6903,134 @@ app.post('/api/stamps/:id/revoke', authenticateToken, async (req, res) => {
   } catch (err) { console.error('POST stamps revoke:', err); res.status(500).json({ error: 'Could not revoke the stamp.' }); }
 });
 
+function getRecordStorageAssets(record) {
+  const assets = new Map();
+  const addAsset = (storedId, storedUrl) => {
+    const rawId = typeof storedId === 'string' ? storedId.trim() : '';
+    const url = typeof storedUrl === 'string' ? storedUrl.trim() : '';
+    const r2Key = parseR2AssetId(rawId) || parseR2Reference(rawId) || parseR2Reference(url);
+    const id = r2Key ? makeR2AssetId(r2Key) : rawId;
+    if (!id) return;
+    if (!assets.has(id)) assets.set(id, { id, references: new Set(), resourceType: 'raw' });
+    const asset = assets.get(id);
+    if (url) asset.references.add(url);
+    if (r2Key) asset.references.add(`r2://${r2Key}`);
+  };
+  let supportingFiles = record.supporting_files;
+  if (typeof supportingFiles === 'string') {
+    try { supportingFiles = JSON.parse(supportingFiles); } catch { supportingFiles = []; }
+  }
+  if (!Array.isArray(supportingFiles)) supportingFiles = [];
+
+  addAsset(record.attachment_id, record.file_path);
+  addAsset(record.stamped_doc_public_id, record.stamped_doc_url);
+  for (const file of supportingFiles) addAsset(file?.public_id, file?.url);
+
+  return [...assets.values()].map(asset => ({
+    ...asset,
+    references: [...asset.references],
+  }));
+}
+
+async function hasRecordStorageReference(asset) {
+  const ids = [asset.id];
+  const references = asset.references;
+  for (const table of VALID_RECORD_TABLES) {
+    const { rows } = await pool.query(
+      `SELECT 1 FROM ${table}
+       WHERE attachment_id = ANY($1::text[])
+          OR stamped_doc_public_id = ANY($1::text[])
+          OR file_path = ANY($2::text[])
+          OR stamped_doc_url = ANY($2::text[])
+          OR EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(supporting_files) = 'array'
+                THEN supporting_files ELSE '[]'::jsonb END
+            ) AS supporting_file
+            WHERE supporting_file->>'public_id' = ANY($1::text[])
+               OR supporting_file->>'url' = ANY($2::text[])
+          )
+       LIMIT 1`,
+      [ids, references]
+    );
+    if (rows.length) return true;
+  }
+  return false;
+}
+
 app.delete('/api/delete-record', authenticateToken, async (req, res) => {
   const { projectId, recordId, recordType } = req.body;
   const userId = req.user.user_id;
   const table  = resolveTable(recordType);
   if (!table) return res.status(400).json({ error: 'Invalid or missing recordType.' });
+  let client;
+  let deletedRecord;
   try {
-    const { rows } = await pool.query(`SELECT uploaded_by, role FROM ${table} WHERE id=$1 AND project_id=$2`, [recordId, projectId]);
-    if (!rows.length) return res.status(404).json({ error: 'Record not found.' });
-    if (String(rows[0].uploaded_by) !== String(userId) || getSide(rows[0].role) !== getSide(req.user.role)) return res.status(403).json({ error: 'Only the uploader can delete this record.' });
-    const { rows: decidedRows } = await pool.query(`SELECT 1 FROM document_reviews WHERE record_type=$1 AND record_id=$2 AND action IN ('approved','accepted','rejected') LIMIT 1`, [table, recordId]);
-    const { rows: signedRows } = await pool.query(`SELECT 1 FROM record_signers WHERE record_table=$1 AND record_id=$2 AND status='signed' LIMIT 1`, [table, recordId]);
-    if (decidedRows.length || signedRows.length) return res.status(409).json({ error: 'A record under review can no longer be deleted.' });
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const { rows } = await client.query(`SELECT * FROM ${table} WHERE id=$1 AND project_id=$2 FOR UPDATE`, [recordId, projectId]);
+    if (!rows.length) throw Object.assign(new Error('Record not found.'), { status: 404 });
+    deletedRecord = rows[0];
+    if (String(deletedRecord.uploaded_by) !== String(userId) || getSide(deletedRecord.role) !== getSide(req.user.role)) {
+      throw Object.assign(new Error('Only the uploader can delete this record.'), { status: 403 });
+    }
+    const { rows: decidedRows } = await client.query(
+      `SELECT 1 FROM document_reviews WHERE record_type=$1 AND record_id=$2 AND action IN ('approved','accepted','rejected') LIMIT 1`,
+      [table, recordId]
+    );
+    const { rows: signedRows } = await client.query(
+      `SELECT 1 FROM record_signers WHERE record_table=$1 AND record_id=$2 AND status='signed' LIMIT 1`,
+      [table, recordId]
+    );
+    if (decidedRows.length || signedRows.length) {
+      throw Object.assign(new Error('A record under review can no longer be deleted.'), { status: 409 });
+    }
     // A deleted revision gives the rejected record back its open queries
-    await pool.query(`UPDATE ${table} SET superseded_by_id=NULL WHERE superseded_by_id=$1 AND project_id=$2`, [recordId, projectId]);
-    await pool.query(`UPDATE record_queries SET status='open', response=NULL, responded_at=NULL, responded_in_record_id=NULL, responded_by_role=NULL, responded_by_id=NULL WHERE record_table=$1 AND responded_in_record_id=$2`, [table, recordId]);
-    await pool.query('DELETE FROM record_signers WHERE record_table=$1 AND record_id=$2', [table, recordId]);
-    await pool.query('DELETE FROM record_queries WHERE record_table=$1 AND record_id=$2', [table, recordId]);
-    await pool.query(`DELETE FROM notification_recipients WHERE notification_id IN (SELECT id FROM notifications WHERE entity_id=$1 AND entity_type=$2)`, [recordId, table]);
-    await pool.query('DELETE FROM notifications WHERE entity_id=$1 AND entity_type=$2', [recordId, table]);
-    await pool.query('DELETE FROM document_reviews WHERE record_type=$1 AND record_id=$2', [table, recordId]);
-    await pool.query(`DELETE FROM ${table} WHERE id=$1 AND project_id=$2`, [recordId, projectId]);
-    res.json({ success: true, message: 'Record deleted successfully.' });
-  } catch (err) { console.error('Delete record error:', err); res.status(500).json({ error: 'Failed to delete record.' }); }
+    await client.query(`UPDATE ${table} SET superseded_by_id=NULL WHERE superseded_by_id=$1 AND project_id=$2`, [recordId, projectId]);
+    await client.query(`UPDATE record_queries SET status='open', response=NULL, responded_at=NULL, responded_in_record_id=NULL, responded_by_role=NULL, responded_by_id=NULL WHERE record_table=$1 AND responded_in_record_id=$2`, [table, recordId]);
+    await client.query('DELETE FROM record_signers WHERE record_table=$1 AND record_id=$2', [table, recordId]);
+    await client.query('DELETE FROM record_queries WHERE record_table=$1 AND record_id=$2', [table, recordId]);
+    await client.query(`DELETE FROM notification_recipients WHERE notification_id IN (SELECT id FROM notifications WHERE entity_id=$1 AND entity_type=$2)`, [recordId, table]);
+    await client.query('DELETE FROM notifications WHERE entity_id=$1 AND entity_type=$2', [recordId, table]);
+    await client.query('DELETE FROM document_reviews WHERE record_type=$1 AND record_id=$2', [table, recordId]);
+    const deleted = await client.query(`DELETE FROM ${table} WHERE id=$1 AND project_id=$2 RETURNING id`, [recordId, projectId]);
+    if (!deleted.rowCount) throw Object.assign(new Error('Record not found.'), { status: 404 });
+    await client.query('COMMIT');
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(rollbackErr => console.error('Delete record rollback failed:', rollbackErr.message));
+    console.error('Delete record error:', err);
+    return res.status(err.status || 500).json({ error: err.status ? err.message : 'Failed to delete record.' });
+  } finally {
+    client?.release();
+  }
+
+  let storageCleanupIncomplete = false;
+  for (const asset of getRecordStorageAssets(deletedRecord)) {
+    try {
+      if (await hasRecordStorageReference(asset)) continue;
+      const result = await destroyStoredAsset({
+        id: asset.id,
+        resourceType: asset.resourceType,
+        r2Storage,
+        cloudinary,
+      });
+      if (!result || !['ok', 'not found'].includes(result.result)) {
+        throw new Error(`Unexpected storage deletion result: ${result?.result || 'no result'}`);
+      }
+    } catch (err) {
+      storageCleanupIncomplete = true;
+      console.error('[delete-record] stored file cleanup failed:', err.message);
+    }
+  }
+
+  return res.json({
+    success: true,
+    message: storageCleanupIncomplete
+      ? 'Record deleted, but one or more files could not be removed from storage.'
+      : 'Record deleted successfully.',
+    storageCleanupIncomplete,
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -8175,11 +8301,15 @@ app.get('/api/meetings/:id/minute/pdf', authenticateToken, async (req, res) => {
     `, [req.params.id]);
     if (!rows.length) return res.status(404).json({ error: 'Meeting report not found' });
     if (!await canViewMeeting(req.user, rows[0])) return res.status(403).json({ error: 'Access denied to this meeting' });
-    const fileResponse = await fetch(rows[0].url);
-    if (!fileResponse.ok) return res.status(502).json({ error: 'Saved meeting report is unavailable' });
+    let fileBytes;
+    try {
+      fileBytes = await getStoredFileBytes(rows[0].url);
+    } catch {
+      return res.status(502).json({ error: 'Saved meeting report is unavailable' });
+    }
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="meeting-${req.params.id}-report.pdf"`);
-    return res.send(Buffer.from(await fileResponse.arrayBuffer()));
+    return res.send(fileBytes);
   } catch (err) {
     console.error('Meeting report download error:', err);
     return res.status(500).json({ error: 'Could not download the meeting report PDF' });
