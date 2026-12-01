@@ -366,6 +366,43 @@ test('completion: needs 100% and no open rework; snags keep the activity open un
   assert.equal(Number((await q(`SELECT certified_progress_pct FROM planning_execution WHERE id=$1`, [act.id]))[0].certified_progress_pct), 100);
 });
 
+test('consultant can close a driving activity from 100% certified progress without a separate completion request', async () => {
+  const created = await call('POST', '/api/planning-execution/create-with-tasks', leader, {
+    ...common, title: 'Final progress closure', activity_type: 'percentage',
+    tasks: [{ title: 'Finish', assigned_members: [{ id: 101 }] }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const activity = created.body.activity;
+  const task = created.body.tasks[0];
+  const reported = await report(m(101), { taskId: task.id, reportDate: '2026-03-16', progressPct: 100 });
+  assert.equal(reported.status, 201, JSON.stringify(reported.body));
+  assert.equal((await approve(reported.body.entry.id)).status, 200);
+  const request = await call('POST', `/api/activities/${activity.id}/verifications`, leader, {});
+  assert.equal(request.status, 201, JSON.stringify(request.body));
+  const decision = await call('PUT', `/api/verifications/${request.body.verification.id}/decide`, cons, {
+    certification_note: 'Final work checked on site.', status: 'verified',
+  });
+  assert.equal(decision.status, 200, JSON.stringify(decision.body));
+  assert.equal(decision.body.certified_progress_pct, 100);
+  assert.equal(decision.body.activity_closed, false);
+
+  assert.equal((await call('POST', `/api/activities/${activity.id}/close`, leader, {})).status, 403);
+  const snag = await call('POST', `/api/activities/${activity.id}/rework`, cons, {
+    kind: 'snag', reason: 'Small finishing item', certified_progress_pct: 90,
+  });
+  assert.equal(snag.status, 201, JSON.stringify(snag.body));
+  const blocked = await call('POST', `/api/activities/${activity.id}/close`, cons, {});
+  assert.equal(blocked.status, 409);
+  assert.match(blocked.body.error, /open rework and snags/);
+  await call('PUT', `/api/rework/${snag.body.item.id}/close`, cons, {});
+  const closed = await call('POST', `/api/activities/${activity.id}/close`, cons, {});
+  assert.equal(closed.status, 200, JSON.stringify(closed.body));
+  assert.equal(closed.body.activity_closed, true);
+  assert.equal((await q(`SELECT status FROM planning_execution WHERE id=$1`, [activity.id]))[0].status, 'closed');
+  assert.deepEqual((await q(`SELECT DISTINCT status FROM workspace_work_center WHERE activity_id=$1`, [activity.id]))
+    .map((item) => item.status), ['closed']);
+});
+
 test('read receipts, unread markers and history', async () => {
   const c = await call('POST', '/api/planning-execution/create-with-tasks', leader, { ...common, title: 'Receipt check', activity_type: 'percentage',
     tasks: [{ title: 'Receipt task', assigned_members: [{ id: 101 }] }] });

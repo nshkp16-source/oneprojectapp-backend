@@ -42,8 +42,12 @@ test('Work Center report entry uses a short form with optional site details and 
   assert.match(html, /Complete all required checklist items before approving this report\./);
 });
 
-test('milestone completion is offered after final activity closure and remains available from its progress log', () => {
+test('final certified progress can close the activity and then offer milestone completion', () => {
   const dashboard = scripts.join('\n');
+  assert.match(dashboard, /Number\(result\.certified_progress_pct\) >= 100/);
+  assert.match(dashboard, /Close the activity now\? Choose Cancel to leave it open and close it later from the activity details/);
+  assert.match(dashboard, /\/activities\/\$\{encodeURIComponent\(recordId\)\}\/close/);
+  assert.match(dashboard, /data-pe-action="close-activity"/);
   assert.match(dashboard, /result\.activity_closed && result\.milestone && activity\.drives_milestone/);
   assert.match(dashboard, /detail\.can_complete\?\.ok && window\.confirm/);
   assert.match(dashboard, /Choose Cancel to do this later from the milestone progress log/);

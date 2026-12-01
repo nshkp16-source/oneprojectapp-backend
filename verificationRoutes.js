@@ -6,9 +6,9 @@
 //   2. A named consultant inspector (team member) may recommend first, then a consultant leader decides:
 //        verified | verified_with_changes (own figure and reason) | rejected (reason and rework).
 //   3. A decision on progress sets the activity's certified progress and re-syncs the linked milestone.
-//      A verified decision also ends the consultant's temporary milestone value, if one is active.
-//   4. A verified completion closes the activity (and its tasks). If the consultant lists snags, the activity
-//      closes automatically when the last snag is closed.
+//      At 100%, a consultant may close the activity directly after checking that no rework remains.
+//   4. A verified completion also closes the activity (and its tasks). If the consultant lists snags, the
+//      activity closes automatically when the last snag is closed.
 //
 // Wiring in server.js:
 //
@@ -55,12 +55,14 @@ async function notifySafe(deps, args) {
   try { await deps.notify(args); } catch (err) { console.error('[verification] notification failed (non-fatal):', err.message); }
 }
 
-/** Close an activity (and its tasks) once completion is certified and nothing is open. Returns true when closed. */
-export async function closeIfCertified(client, activityId, actor) {
-  const act = (await client.query(`SELECT id, status, side FROM planning_execution WHERE id = $1 FOR UPDATE`, [activityId])).rows[0];
+/** Close an activity (and its tasks) after completion certification or a direct 100% progress close. */
+export async function closeIfCertified(client, activityId, actor, { allowProgressCertificate = false } = {}) {
+  const act = (await client.query(`SELECT id, status, side, certified_progress_pct FROM planning_execution WHERE id = $1 FOR UPDATE`, [activityId])).rows[0];
   if (!act || act.status === 'closed') return false;
-  const certified = (await client.query(
-    `SELECT 1 FROM activity_verifications WHERE activity_id = $1 AND kind = 'completion' AND status IN ('verified','verified_with_changes') LIMIT 1`, [activityId])).rows.length > 0;
+  const certified = allowProgressCertificate
+    ? Number(act.certified_progress_pct) >= 100
+    : (await client.query(
+      `SELECT 1 FROM activity_verifications WHERE activity_id = $1 AND kind = 'completion' AND status IN ('verified','verified_with_changes') LIMIT 1`, [activityId])).rows.length > 0;
   if (!certified) return false;
   const open = (await client.query(`SELECT 1 FROM rework_items WHERE activity_id = $1 AND status <> 'closed' LIMIT 1`, [activityId])).rows.length > 0;
   if (open) return false;
@@ -262,6 +264,43 @@ export function registerVerificationRoutes(app, deps) {
   async function loadActivity(client, activityId, lock = false) {
     return (await client.query(`SELECT * FROM planning_execution WHERE id = $1 ${lock ? 'FOR UPDATE' : ''}`, [activityId])).rows[0];
   }
+
+  // Consultants can close already-certified work without asking the contractor for a second completion review.
+  app.post('/api/activities/:activityId/close', authenticateToken, requireProjectLifecycleWrite, async (req, res) => {
+    let client;
+    try {
+      const { user_id: userId, role } = req.user;
+      if (!leaderOn(role, 'Consultant')) throw new HttpError(403, 'Only consultant leaders and PMs can close an activity.');
+      const activityId = parseInt(req.params.activityId, 10);
+      if (!Number.isInteger(activityId) || activityId <= 0) throw new HttpError(400, 'A valid activity ID is required.');
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const activity = await loadActivity(client, activityId, true);
+      if (!activity) throw new HttpError(404, 'Activity not found.');
+      if (!(await isMember(deps, activity.project_id, userId, role)))
+        throw new HttpError(403, 'You are not a member of this project.');
+      if (activity.status === 'closed') throw new HttpError(409, 'Activity is already closed.');
+      if (Number(activity.certified_progress_pct) < 100)
+        throw new HttpError(409, 'The activity must have 100% certified progress before it can be closed.');
+      const openRework = (await client.query(
+        `SELECT COUNT(*)::int AS count FROM rework_items WHERE activity_id = $1 AND status <> 'closed'`, [activityId])).rows[0].count;
+      if (openRework) throw new HttpError(409, 'Close all open rework and snags before closing this activity.');
+      const closed = await closeIfCertified(client, activityId, { id: userId, role }, { allowProgressCertificate: true });
+      if (!closed) throw new HttpError(409, 'The activity could not be closed. Refresh and check its status.');
+      const link = await syncLinkedMilestone(client, activity, { id: userId, role });
+      const milestone = link ? await syncMilestone(client, link.kind, link.id, { id: userId, role }) : null;
+      await client.query('COMMIT');
+      await notifySafe(deps, {
+        projectId: activity.project_id, entityId: activityId, entityType: 'planning_execution',
+        message: `Activity "${activity.title}" was closed by ${role}.`,
+        actorId: userId, actorRole: role, recipients: await leadersOf(deps, activity.project_id, 'Contractor'),
+      });
+      return res.json({ success: true, activity_closed: true, milestone });
+    } catch (err) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return fail(res, err, 'POST /api/activities/:activityId/close:');
+    } finally { if (client) client.release(); }
+  });
 
   // ── 1. request ─────────────────────────────────────────────────────────────
   app.post('/api/activities/:activityId/verifications', authenticateToken,
