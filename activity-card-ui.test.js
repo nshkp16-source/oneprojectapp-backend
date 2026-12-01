@@ -48,7 +48,9 @@ test('milestone completion is offered after final activity closure and remains a
   assert.match(dashboard, /detail\.can_complete\?\.ok && window\.confirm/);
   assert.match(dashboard, /Choose Cancel to do this later from the milestone progress log/);
   assert.match(dashboard, /id="p3ActivityMilestoneLogActions"/);
-  assert.match(dashboard, /canManage && \(isCompleted \|\| completion\.ok\)/);
+  assert.match(dashboard, /const actionMarkup = canManage/);
+  assert.match(dashboard, /Cannot complete yet:/);
+  assert.match(dashboard, /!isCompleted && !completion\.ok \? 'disabled/);
   assert.match(dashboard, /data-p3-milestone-log-action/);
   assert.doesNotMatch(dashboard, /data-p3-complete-activity-milestone/);
 });
