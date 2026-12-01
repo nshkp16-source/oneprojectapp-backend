@@ -1,4 +1,5 @@
 export const SUPPORTING_ATTACHMENT_TYPES = Object.freeze([
+  'general',
   'site_photos',
   'daily_progress',
   'materials_delivery',
@@ -11,10 +12,13 @@ export const SUPPORTING_ATTACHMENT_TYPES = Object.freeze([
 ]);
 
 export function parseSupportingAttachmentType(metadata) {
-  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata))
+  if (metadata == null) return { attachmentType: 'general', customAttachmentType: null };
+  if (typeof metadata !== 'object' || Array.isArray(metadata))
     return { error: 'Choose a valid supporting attachment title.' };
 
-  const attachmentType = metadata.attachmentType;
+  const rawType = metadata.attachmentType;
+  const attachmentType = rawType == null || (typeof rawType === 'string' && !rawType.trim())
+    ? 'general' : rawType;
   if (typeof attachmentType !== 'string' || !SUPPORTING_ATTACHMENT_TYPES.includes(attachmentType))
     return { error: 'Choose a valid supporting attachment title.' };
 

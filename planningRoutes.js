@@ -1755,6 +1755,7 @@ function registerMilestoneRoutes(app, deps) {
       }));
       return res.json({
         id: ms.id, kind, title: ms.title, progress_source: ms.progress_source,
+        activity_status: ms.activity_status,
         progress_pct: Number(ms.progress_pct), derived_progress_pct: Number(ms.derived_progress_pct),
         coverage_pct: milestoneCoverage(acts), activities, breakdown_request: breakdown,
         temporary_value: override, can_complete: completion,

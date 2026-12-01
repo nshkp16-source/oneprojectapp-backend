@@ -7,6 +7,14 @@ test('accepts a predefined supporting attachment title', () => {
     attachmentType: 'daily_progress',
     customAttachmentType: '',
   }), { attachmentType: 'daily_progress', customAttachmentType: null });
+  assert.deepEqual(parseSupportingAttachmentType({}), {
+    attachmentType: 'general',
+    customAttachmentType: null,
+  });
+  assert.deepEqual(parseSupportingAttachmentType(null), {
+    attachmentType: 'general',
+    customAttachmentType: null,
+  });
 });
 
 test('requires a valid predefined type or bounded custom title for Other', () => {
@@ -19,7 +27,6 @@ test('requires a valid predefined type or bounded custom title for Other', () =>
     attachmentType: 'other',
     customAttachmentType: 'x'.repeat(121),
   }).error, /120 characters/);
-  assert.match(parseSupportingAttachmentType({}).error, /valid supporting attachment title/);
 });
 
 test('rejects document-management categories from supporting evidence', () => {

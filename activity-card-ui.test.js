@@ -6,16 +6,52 @@ import * as acorn from 'acorn';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
-const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine', '_peActivityReportHtml',
+test('dashboard modal markup closes before the main layout and CSS contains no JavaScript', () => {
+  const modalStart = html.indexOf('<div id="errorFormModal"');
+  const layoutStart = html.indexOf('<div class="layout">', modalStart);
+  assert.notEqual(modalStart, -1);
+  assert.notEqual(layoutStart, -1);
+  const modalMarkup = html.slice(modalStart, layoutStart);
+  assert.equal((modalMarkup.match(/<div\b/g) || []).length, (modalMarkup.match(/<\/div>/g) || []).length);
+  const styleStart = html.indexOf('<style>');
+  const styleEnd = html.indexOf('</style>', styleStart);
+  assert.doesNotMatch(html.slice(styleStart, styleEnd), /\bconst resources\s*=/);
+});
+const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
+  '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
+  '_peDownloadActivityReportPdf',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
-  '_peWorkByTaskHtml'];
+  '_peWorkByTaskHtml', '_wcInitReportWizard'];
 const source = scripts.map((script) => {
   const ast = acorn.parse(script, { ecmaVersion: 'latest', sourceType: 'script' });
   return ast.body.filter((node) => node.type === 'FunctionDeclaration' && names.includes(node.id.name))
     .map((node) => script.slice(node.start, node.end)).join('\n');
 }).join('\n');
 for (const name of names) assert.match(source, new RegExp(`function ${name}\\(`), `${name} was not found`);
+
+test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {
+  assert.match(source, /One short form: what I did, how much, photos, notes, submit/);
+  assert.match(source, /Add site details \(optional\)/);
+  assert.match(source, /data-wc-report-main/);
+  assert.match(source, /data-wc-report-more/);
+  assert.match(source, /data-wc-report-save-draft/);
+  assert.match(source, /wc-report-draft-/);
+  assert.match(source, /field\.type !== 'file'/);
+  assert.match(html, /incompleteRequiredChecklist/);
+  assert.match(html, /Complete all required checklist items before approving this report\./);
+});
+
+test('milestone completion is offered after final activity closure and remains available from its progress log', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /result\.activity_closed && result\.milestone && activity\.drives_milestone/);
+  assert.match(dashboard, /detail\.can_complete\?\.ok && window\.confirm/);
+  assert.match(dashboard, /Choose Cancel to do this later from the milestone progress log/);
+  assert.match(dashboard, /id="p3ActivityMilestoneLogActions"/);
+  assert.match(dashboard, /canManage && \(isCompleted \|\| completion\.ok\)/);
+  assert.match(dashboard, /data-p3-milestone-log-action/);
+  assert.doesNotMatch(dashboard, /data-p3-complete-activity-milestone/);
+});
 
 function render(card, viewerRole = 'ConsultantPM', verificationData = { verifications: [], rework: [] }) {
   const context = {
@@ -45,7 +81,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(linked, /data-pe-tab="overview"/);
   assert.doesNotMatch(linked, /data-pe-tab="tasks"/);   // a consultant does not get the contractor's internal task breakdown
   assert.match(linked, /data-pe-tab="work"/);   // Tasks and Progress now live together in the Work tab
-  assert.match(linked, /data-pe-tab="attachments"/);
+  assert.match(linked, /data-pe-files-fold/); // Files remain available in a folded overview panel
   assert.match(linked, /class="detail-tab"/);
   assert.doesNotMatch(linked, /rc-btn--approve/);
   assert.doesNotMatch(linked, /Activity dates|Created by|>Title</);
@@ -152,9 +188,11 @@ test('report overview uses the activity-report endpoint payload contract', () =>
   const report = {
     activity: {
       id: 9, title: 'Bridge footing', description: 'Footings', done_when: 'Complete all pours',
-      start_date: '2026-11-01', end_date: '2026-11-05', unit: 'm3',
+      start_date: '2026-11-01', end_date: '2026-11-05', unit: 'm3', activity_type: 'quantity', planned_quantity: 100,
       legacy_planned: { work: 'Excavate and pour', manpower: '4 crew', equipment: 'Excavator', materials: 'Concrete' },
     },
+    as_of_date: '2026-11-03',
+    viewer: { mode: 'consultant', side: 'Consultant' },
     progress: { claimed_pct: 65, certified_pct: 40, variance_pct: 10 },
     quantities: { planned: 100, claimed: 65, certified: 40 },
     daily_log: [{ date: '2026-11-02', task_title: 'Excavation', reported_by_name: 'Ana', work_done: 'Cut trench', quantity: 40, running_total: 40 },
@@ -181,6 +219,11 @@ test('report overview uses the activity-report endpoint payload contract', () =>
   assert.match(html, /CERT-12/);
   assert.match(html, /OneProjectApp&nbsp; \| &nbsp;Activity Report/);
   assert.match(html, /ACTIVITY PROGRESS REPORT/);
+  assert.match(html, /aria-label="Progress against plan chart showing Plan and Claimed"/);
+  assert.match(html, /<polyline points="/);
+  assert.match(html, /Plan/);
+  assert.match(source, /const drawProgressChart = \(\) =>/);
+  assert.equal((source.match(/heading\('1\. Progress against plan'\);\s*drawProgressChart\(\);/g) || []).length, 2);
   assert.match(html, /data-pe-download-report/);
   assert.match(html, /Planned today/);
   assert.doesNotMatch(html, /pe-fold|Show \d+ more/);
@@ -191,6 +234,18 @@ test('report overview uses the activity-report endpoint payload contract', () =>
     'Attachments', 'Next period', 'Certificates']) {
     assert.ok(html.includes(section), `report section missing: ${section}`);
   }
+  const clientReport = {
+    ...report,
+    viewer: { mode: 'client', side: 'Client' },
+    certificates: [{ decided_at: '2026-11-02', certified_pct: 25 }],
+    progress: { certified_pct: 25 },
+  };
+  const clientChart = vm.runInContext(
+    `_peActivityProgressChartSvg(__clientReport)`,
+    Object.assign(context, { __clientReport: clientReport }),
+  );
+  assert.match(clientChart, /chart showing Plan and Certified/);
+  assert.doesNotMatch(clientChart, /Claimed/);
 });
 
 test('consultant certification tab includes approved-work review evidence and existing decision flow', () => {

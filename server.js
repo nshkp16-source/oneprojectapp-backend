@@ -8659,6 +8659,10 @@ app.post('/api/complete-milestone', authenticateToken, async (req, res) => {
     if (!msRes.rows.length) return res.status(404).json({ error: 'Milestone not found' });
     const ms=msRes.rows[0];
     if (ms.activity_status==='completed') return res.status(409).json({ error: 'Milestone is already completed' });
+    if (ms.progress_source === 'activities' && !['Consultant', 'ConsultantPM'].includes(normalizeRole(req.user.role))) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Only a consultant can complete an activity-driven milestone.' });
+    }
     const completionCheck = await milestoneCompletionCheck(client, isExt ? 'additional' : 'baseline', milestoneId);
     if (!completionCheck.ok) { await client.query('ROLLBACK'); return res.status(422).json({ error: completionCheck.reasons.join(' '), reasons: completionCheck.reasons }); }
     const planned=parseFloat(ms.quantity)||0,exec=parseFloat(ms.executed)||0;
@@ -8696,8 +8700,12 @@ app.post('/api/reopen-milestone', authenticateToken, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const result = await client.query(`SELECT id FROM ${table} WHERE id=$1 AND project_id=$2 FOR UPDATE`, [milestoneId, projectId]);
+    const result = await client.query(`SELECT id, progress_source FROM ${table} WHERE id=$1 AND project_id=$2 FOR UPDATE`, [milestoneId, projectId]);
     if (!result.rows.length) return res.status(404).json({ error: 'Milestone not found' });
+    if (result.rows[0].progress_source === 'activities' && !['Consultant', 'ConsultantPM'].includes(normalizeRole(req.user.role))) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Only a consultant can reopen an activity-driven milestone.' });
+    }
     const count = await client.query(`SELECT COUNT(*)::int AS count FROM ${entryTable} WHERE ${foreignKey}=$1`, [milestoneId]);
     const status = count.rows[0].count > 0 ? 'in_progress' : 'planned';
     await client.query(`UPDATE ${table} SET activity_status=$1,progress_pct=LEAST(progress_pct,99.99),completed_at=NULL,updated_at=now() WHERE id=$2`, [status, milestoneId]);
