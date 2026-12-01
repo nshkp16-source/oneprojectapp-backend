@@ -71,6 +71,7 @@ test('progress detail: contractor and consultant see claimed and certified, the 
   const c = await call('GET', '/api/milestones/baseline/1/progress-detail', cons);
   assert.equal(c.status, 200, JSON.stringify(c.body));
   assert.equal(c.body.coverage_pct, 100);
+  assert.equal(c.body.can_complete.ok, true);
   assert.deepEqual(Object.keys(c.body.activities[0]).includes('claimed'), true);
   const cl = await call('GET', '/api/milestones/baseline/1/progress-detail', client);
   assert.equal(cl.status, 200);
@@ -79,10 +80,19 @@ test('progress detail: contractor and consultant see claimed and certified, the 
   assert.equal((await call('GET', '/api/milestones/sideways/1/progress-detail', cons)).status, 400);
 });
 
-test('completion check: blocked until the activity is closed, not applied to typed milestones', async () => {
+test('completion check: fully certified activities are eligible before closure; open rework still blocks', async () => {
   const c = await milestoneCompletionCheck(pool, 'baseline', 1);
-  assert.equal(c.ok, false);
-  assert.match(c.reasons.join(' '), /closed/);
+  assert.equal(c.ok, true, JSON.stringify(c.reasons));
+  const snag = await call('POST', `/api/activities/${act.id}/rework`, cons, {
+    kind: 'snag', reason: 'Finish cleanup', certified_progress_pct: 90,
+  });
+  assert.equal(snag.status, 201, JSON.stringify(snag.body));
+  const blocked = await milestoneCompletionCheck(pool, 'baseline', 1);
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.reasons.join(' '), /100% certified/);
+  assert.match(blocked.reasons.join(' '), /open rework and snags/);
+  await call('PUT', `/api/rework/${snag.body.item.id}/close`, cons, {});
+  assert.equal((await milestoneCompletionCheck(pool, 'baseline', 1)).ok, true);
   assert.equal((await milestoneCompletionCheck(pool, 'baseline', 2)).ok, true);
 });
 

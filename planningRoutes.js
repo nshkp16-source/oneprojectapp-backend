@@ -1527,15 +1527,20 @@ async function typedProgressBlockedReason(db, kind, milestoneId) {
     : null;
 }
 
-/** The completion check for the existing complete-milestone route. Typed (manual) milestones are not affected. */
+/** Allow completion when every driving activity is fully certified; the route closes those activities atomically. */
 async function milestoneCompletionCheck(db, kind, milestoneId) {
   const m = MILESTONE[kind];
   const ms = (await db.query(`SELECT progress_source, override_pct FROM ${m.table} WHERE id = $1`, [milestoneId])).rows[0];
   if (!ms || ms.progress_source !== 'activities') return { ok: true, reasons: [] };
   const activities = (await db.query(
     `SELECT status, drives_milestone, milestone_weight_pct, certified_progress_pct FROM planning_execution WHERE ${m.col} = $1`, [milestoneId])).rows;
+  const openRework = Number((await db.query(
+    `SELECT COUNT(*)::int AS count
+     FROM rework_items r
+     JOIN planning_execution pe ON pe.id = r.activity_id
+     WHERE pe.${m.col} = $1 AND pe.drives_milestone = TRUE AND r.status <> 'closed'`, [milestoneId])).rows[0]?.count) > 0;
   const open = (await db.query(`SELECT 1 FROM milestone_breakdown_requests WHERE ${fkCol(kind)} = $1 AND status = 'open'`, [milestoneId])).rows.length > 0;
-  return canCompleteMilestone({ activities, breakdownOpen: open, overrideActive: ms.override_pct != null });
+  return canCompleteMilestone({ activities, breakdownOpen: open, overrideActive: ms.override_pct != null, openRework });
 }
 
 function registerMilestoneRoutes(app, deps) {

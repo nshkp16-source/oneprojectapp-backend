@@ -149,11 +149,14 @@ test('the consultant temporary value can only lower progress and needs a reason'
   assert.notEqual(R.checkOverride({ value: 40, derived: 70, reason: '  ' }), null);
 });
 
-test('milestone completion needs full coverage, closed activities and no open hold', () => {
+test('milestone completion needs full coverage, certified activities and no open rework', () => {
   const partial = [{ drives_milestone: true, milestone_weight_pct: 60, certified_progress_pct: 100, status: 'closed' }];
   assert.ok(!R.canCompleteMilestone({ activities: partial }).ok);
   const open = [{ drives_milestone: true, milestone_weight_pct: 100, certified_progress_pct: 100, status: 'completed' }];
-  assert.match(R.canCompleteMilestone({ activities: open }).reasons.join(' '), /closed/);
+  assert.ok(R.canCompleteMilestone({ activities: open }).ok);    // no separate activity-close step is required
+  assert.match(R.canCompleteMilestone({ activities: [{ ...open[0], certified_progress_pct: 99 }] }).reasons.join(' '), /100% certified/);
+  assert.match(R.canCompleteMilestone({ activities: [{ drives_milestone: true, milestone_weight_pct: 100 }] }).reasons.join(' '), /100% certified/);
+  assert.match(R.canCompleteMilestone({ activities: open, openRework: true }).reasons.join(' '), /open rework and snags/);
   const ok = [{ drives_milestone: true, milestone_weight_pct: 100, certified_progress_pct: 100, status: 'closed' }];
   assert.ok(!R.canCompleteMilestone({ activities: ok, overrideActive: true }).ok);
   assert.ok(!R.canCompleteMilestone({ activities: [] }).ok);

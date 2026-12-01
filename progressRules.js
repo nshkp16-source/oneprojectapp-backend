@@ -230,12 +230,14 @@ export function checkOverride({ value, derived, reason }) {
 }
 
 /** Can the milestone be completed? Returns { ok, reasons }. */
-export function canCompleteMilestone({ activities, breakdownOpen = false, overrideActive = false }) {
+export function canCompleteMilestone({ activities, breakdownOpen = false, overrideActive = false, openRework = false }) {
   const reasons = [];
   const drivers = (activities || []).filter((a) => a.drives_milestone);
   if (!drivers.length) reasons.push('No contractor activity is linked to this milestone.');
   if (milestoneCoverage(activities) !== 100) reasons.push('Activity weights must add up to 100.');
-  if (drivers.some((a) => a.status !== 'closed')) reasons.push('Every linked activity must be closed (completion certified).');
+  if (drivers.some((a) => !Number.isFinite(Number(a.certified_progress_pct)) || Number(a.certified_progress_pct) < 100))
+    reasons.push('Every linked activity must have 100% certified progress.');
+  if (openRework) reasons.push('Close all open rework and snags on linked activities.');
   if (breakdownOpen) reasons.push('A breakdown request is open.');
   if (overrideActive) reasons.push('A temporary value set by the consultant is still active.');
   return { ok: reasons.length === 0, reasons };

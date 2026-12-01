@@ -8655,10 +8655,20 @@ app.post('/api/complete-milestone', authenticateToken, async (req, res) => {
   const client=await pool.connect();
   try {
     await client.query('BEGIN');
+    const activityMilestoneColumn = isExt ? 'additional_milestone_id' : 'baseline_milestone_id';
+    const milestoneState = (await client.query(
+      `SELECT progress_source FROM ${table} WHERE id=$1 AND project_id=$2`,
+      [milestoneId, projectId])).rows[0];
+    if (!milestoneState) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Milestone not found' }); }
+    const drivingActivityIds = milestoneState.progress_source === 'activities'
+      ? (await client.query(
+        `SELECT id FROM planning_execution WHERE ${activityMilestoneColumn}=$1 AND drives_milestone=TRUE ORDER BY id FOR UPDATE`,
+        [milestoneId])).rows.map((activity) => activity.id)
+      : [];
     const msRes=await client.query(`SELECT * FROM ${table} WHERE id=$1 AND project_id=$2 FOR UPDATE`,[milestoneId,projectId]);
-    if (!msRes.rows.length) return res.status(404).json({ error: 'Milestone not found' });
+    if (!msRes.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Milestone not found' }); }
     const ms=msRes.rows[0];
-    if (ms.activity_status==='completed') return res.status(409).json({ error: 'Milestone is already completed' });
+    if (ms.activity_status==='completed') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Milestone is already completed' }); }
     if (ms.progress_source === 'activities' && !['Consultant', 'ConsultantPM'].includes(normalizeRole(req.user.role))) {
       await client.query('ROLLBACK');
       return res.status(403).json({ error: 'Only a consultant can complete an activity-driven milestone.' });
@@ -8666,7 +8676,20 @@ app.post('/api/complete-milestone', authenticateToken, async (req, res) => {
     const completionCheck = await milestoneCompletionCheck(client, isExt ? 'additional' : 'baseline', milestoneId);
     if (!completionCheck.ok) { await client.query('ROLLBACK'); return res.status(422).json({ error: completionCheck.reasons.join(' '), reasons: completionCheck.reasons }); }
     const planned=parseFloat(ms.quantity)||0,exec=parseFloat(ms.executed)||0;
-    if (planned>0&&exec<planned) return res.status(422).json({ error:`Cannot complete: only ${exec} of ${planned} ${ms.unit||''} executed` });
+    if (planned>0&&exec<planned) { await client.query('ROLLBACK'); return res.status(422).json({ error:`Cannot complete: only ${exec} of ${planned} ${ms.unit||''} executed` }); }
+    if (drivingActivityIds.length) {
+      await client.query(
+        `UPDATE planning_execution
+         SET status='closed', closed_at=COALESCE(closed_at,NOW()), closed_by_id=$2, closed_by_role=$3,
+             actual_end=COALESCE(actual_end,CURRENT_DATE), updated_at=NOW()
+         WHERE id=ANY($1::int[]) AND status<>'closed'`,
+        [drivingActivityIds, req.user.user_id, req.user.role]);
+      await client.query(
+        `UPDATE workspace_work_center
+         SET status='closed', closed_at=COALESCE(closed_at,NOW()), closed_by_id=$2, closed_by_role=$3, updated_at=NOW()
+         WHERE activity_id=ANY($1::int[]) AND status<>'closed'`,
+        [drivingActivityIds, req.user.user_id, req.user.role]);
+    }
     await client.query(`UPDATE ${table} SET activity_status='completed',progress_pct=100,completed_at=now(),updated_at=now() WHERE id=$1`,[milestoneId]);
     await client.query(
       `UPDATE milestone_progress_requests
@@ -8684,7 +8707,7 @@ app.post('/api/complete-milestone', authenticateToken, async (req, res) => {
     const recipients = await getProjectRecipientKeys(projectId, req.user.user_id, req.user.role);
     await insertNotificationRecipients(client, notificationId, recipients);
     await client.query('COMMIT');
-    res.json({ success:true,completedAt:new Date().toISOString() });
+    res.json({ success:true,completedAt:new Date().toISOString(),activitiesClosed:drivingActivityIds.length });
   } catch(err){await client.query('ROLLBACK');console.error('[POST /api/complete-milestone]',err);res.status(500).json({error:'Failed to complete milestone'});}finally{client.release();}
 });
 
