@@ -29,11 +29,11 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
 
 test('milestone information is shown in the activity card overview', () => {
   const dashboard = scripts.join('\n');
-  assert.match(dashboard, /<div class="pe-label">Milestone<\/div>/);
+  assert.match(dashboard, /csec\('milestone', 'Milestone'/);
   assert.match(dashboard, /Milestone share/);
-  assert.match(dashboard, /% of milestone/);
-  assert.doesNotMatch(dashboard, /<button[^>]*data-pe-action="open-milestone"[\s\S]*?>Open milestone progress<\/button>/);
-  assert.doesNotMatch(dashboard, /csec\('milestone'/);
+  assert.match(dashboard, /Milestone dates/);
+  assert.match(dashboard, /<div class="pe-label">Certified<\/div>/);
+  assert.doesNotMatch(dashboard, /csec\('milestone'[\s\S]*Open milestone progress/);
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
