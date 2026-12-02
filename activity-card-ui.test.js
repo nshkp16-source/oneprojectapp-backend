@@ -26,6 +26,15 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
   assert.match(dashboard, /<div><small>Shown progress<\/small>/);
   assert.match(dashboard, /<div><small>Activity coverage<\/small>/);
 });
+
+test('milestone information is shown in the activity card overview', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /<div class="pe-label">Milestone<\/div>/);
+  assert.match(dashboard, /Milestone share/);
+  assert.match(dashboard, /% of milestone/);
+  assert.doesNotMatch(dashboard, /<button[^>]*data-pe-action="open-milestone"[\s\S]*?>Open milestone progress<\/button>/);
+  assert.doesNotMatch(dashboard, /csec\('milestone'/);
+});
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
   '_peDownloadActivityReportPdf',
@@ -300,7 +309,6 @@ test('consultant certification tab includes approved-work review evidence and ex
     `_peCertificationPanel(__activity, __tasks, __reports, [__verification], [], 'Consultant')`,
     Object.assign(context, { __activity: card.activity, __tasks: card.tasks, __reports: card.progress_reports, __verification: verification }),
   );
-  assert.match(content, /Foundation/);
   assert.match(content, /Activity tasks/);
   assert.match(content, /Approved reports/);
   assert.match(content, /Work covered by this request/);
