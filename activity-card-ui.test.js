@@ -17,6 +17,15 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   const styleEnd = html.indexOf('</style>', styleStart);
   assert.doesNotMatch(html.slice(styleStart, styleEnd), /\bconst resources\s*=/);
 });
+
+test('activity-driven milestone UI removes duplicate progress figures', () => {
+  const dashboard = scripts.join('\n');
+  assert.doesNotMatch(dashboard, /<div><small>Derived progress<\/small>/);
+  assert.doesNotMatch(dashboard, /<div>Derived progress:/);
+  assert.match(dashboard, /Number\(activity\.claimed\) === Number\(activity\.certified\)/);
+  assert.match(dashboard, /<div><small>Shown progress<\/small>/);
+  assert.match(dashboard, /<div><small>Activity coverage<\/small>/);
+});
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
   '_peDownloadActivityReportPdf',
