@@ -350,6 +350,9 @@ export function registerVerificationRoutes(app, deps) {
       const requestNote = String(b.note || '').trim();
       if (requestNote.length > 500) throw new HttpError(400, 'The note cannot exceed 500 characters.');
       const shareActivitySummary = b.shareActivitySummary === true || String(b.shareActivitySummary) === 'true';
+      const sharedPlannedResources = shareActivitySummary ? (await client.query(
+        `SELECT resource_type AS type, name, planned_quantity, unit, planned_hours
+         FROM planned_resources WHERE activity_id = $1 AND task_id IS NULL ORDER BY id`, [act.id])).rows : [];
       const sharedActivitySummary = shareActivitySummary ? {
         title: act.title,
         description: act.description,
@@ -359,10 +362,7 @@ export function registerVerificationRoutes(app, deps) {
         unit: act.unit,
         start_date: dateOnly(act.start_date),
         end_date: dateOnly(act.end_date),
-        planned_work: act.planned_work,
-        planned_manpower: act.planned_manpower,
-        planned_equipment: act.planned_equipment,
-        planned_materials: act.planned_materials,
+        planned_resources: sharedPlannedResources,
       } : null;
 
       const figures = (await client.query(

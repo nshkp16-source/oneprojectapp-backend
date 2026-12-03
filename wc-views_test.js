@@ -220,9 +220,7 @@ test('leader view: no void button once the task is closed', () => {
 test('expanded leader task uses Overview and Reports tabs, with summary first and queries inside their report', () => {
   const t = { ...task, title: 'Excavate trenches', priority: 'high', description: 'Dig to the levels on drawing S-04.',
     activity_description: 'Excavate grid B foundation.', activity_done_when: 'Formation levels confirmed.',
-    activity_planned_quantity: 200, activity_planned_work: 'Excavate and remove spoil.',
-    activity_planned_manpower: '6 workers', activity_planned_equipment: '1 excavator',
-    activity_planned_materials: 'Not required', activity_milestone_title: 'Foundation',
+    activity_planned_quantity: 200, activity_milestone_title: 'Foundation',
     activity_milestone_start: '2026-03-01', activity_milestone_end: '2026-04-30',
     activity_start_date: '2026-03-05', activity_end_date: '2026-04-20' };
   const queries = [{ id: 21, asked_by_role: 'ContractorPM', recipient_email: 'a@x',

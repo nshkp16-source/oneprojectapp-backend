@@ -408,8 +408,7 @@ function registerActivityRoutes(app, deps) {
 
       const activity = (await pool.query(
         `SELECT id, project_id, side, creator_id, creator_role, created_at, milestone_name, title, description, start_date, end_date,
-                planned_quantity, unit, status, activity_type, done_when, planned_work,
-                planned_manpower, planned_equipment, planned_materials, progress_pct,
+                planned_quantity, unit, status, activity_type, done_when, progress_pct,
                 certified_progress_pct, certified_at, baseline_milestone_id, additional_milestone_id,
                 drives_milestone, milestone_weight_pct, actual_end, linked_file_name,
                 linked_file_id, linked_file_url,
@@ -753,17 +752,14 @@ function registerActivityRoutes(app, deps) {
       const updated = (await client.query(`
         UPDATE planning_execution SET
           title = $1, description = $2, done_when = $3, start_date = $4, end_date = $5,
-          activity_type = $6, planned_quantity = $7, unit = $8, planned_work = $9,
-          planned_manpower = $10, planned_equipment = $11, planned_materials = $12,
-          linked_file_name = COALESCE($13, linked_file_name),
-          linked_file_id = COALESCE($14, linked_file_id),
-          linked_file_url = COALESCE($15, linked_file_url),
+          activity_type = $6, planned_quantity = $7, unit = $8,
+          linked_file_name = COALESCE($9, linked_file_name),
+          linked_file_id = COALESCE($10, linked_file_id),
+          linked_file_url = COALESCE($11, linked_file_url),
           updated_at = NOW()
-        WHERE id = $16 RETURNING *`,
+        WHERE id = $12 RETURNING *`,
       [title, req.body.description || '', req.body.done_when || '', start, end, type,
        measured ? plannedQuantity : null, measured ? unit : null,
-       req.body.planned_work || '', req.body.planned_manpower || '',
-       req.body.planned_equipment || '', req.body.planned_materials || '',
        req.file?.originalname || null, file?.public_id || null, file?.secure_url || null, activityId])).rows[0];
 
       if (Object.prototype.hasOwnProperty.call(req.body || {}, 'planned_resources')) {
@@ -890,15 +886,14 @@ function registerActivityRoutes(app, deps) {
       const activity = (await client.query(`
         INSERT INTO planning_execution
           (project_id, side, milestone_name, title, description, start_date, end_date,
-           planned_quantity, unit, planned_work, planned_manpower, planned_equipment, planned_materials,
+           planned_quantity, unit,
            linked_file_name, linked_file_id, linked_file_url, status, creator_id, creator_role,
            activity_type, done_when, baseline_milestone_id, additional_milestone_id, milestone_weight_pct)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'not_yet_started',$17,$18,$19,$20,$21,$22,$23)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'not_yet_started',$13,$14,$15,$16,$17,$18,$19)
         RETURNING *`,
         [projectId, side, milestoneTitle,
          String(b.title).trim(), b.description || '', b.start_date, b.end_date,
-         planned, unit, b.planned_work || '', b.planned_manpower || '', b.planned_equipment || '', b.planned_materials || '',
-         file.name, file.id, file.url, userId, role,
+         planned, unit, file.name, file.id, file.url, userId, role,
          type, String(b.done_when || '').trim() || null, baselineId, additionalId, milestoneWeight])).rows[0];
       await insertPlannedResources(client, projectId, activity.id, null, plannedResources);
       if (attachmentFiles(req).length) await saveAttachments(client, attachmentFiles(req), {

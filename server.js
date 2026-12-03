@@ -9287,10 +9287,6 @@ app.post('/api/fetch-work-center-records', authenticateToken, async (req, res) =
           COALESCE(w.standalone_unit, pe.unit)                       AS activity_unit,
           pe.planned_quantity AS activity_planned_quantity,
           pe.done_when AS activity_done_when,
-          pe.planned_work AS activity_planned_work,
-          pe.planned_manpower AS activity_planned_manpower,
-          pe.planned_equipment AS activity_planned_equipment,
-          pe.planned_materials AS activity_planned_materials,
           COALESCE((SELECT json_agg(json_build_object(
             'id', pr.id, 'type', pr.resource_type, 'name', pr.name,
             'planned_quantity', pr.planned_quantity, 'unit', pr.unit, 'planned_hours', pr.planned_hours
@@ -9351,10 +9347,6 @@ app.post('/api/fetch-work-center-records', authenticateToken, async (req, res) =
           COALESCE(w.standalone_unit, pe.unit)                       AS activity_unit,
           pe.planned_quantity AS activity_planned_quantity,
           pe.done_when AS activity_done_when,
-          pe.planned_work AS activity_planned_work,
-          pe.planned_manpower AS activity_planned_manpower,
-          pe.planned_equipment AS activity_planned_equipment,
-          pe.planned_materials AS activity_planned_materials,
           COALESCE((SELECT json_agg(json_build_object(
             'id', pr.id, 'type', pr.resource_type, 'name', pr.name,
             'planned_quantity', pr.planned_quantity, 'unit', pr.unit, 'planned_hours', pr.planned_hours

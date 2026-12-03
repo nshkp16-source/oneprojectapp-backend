@@ -238,10 +238,6 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       start_date: dateOnly(activity.start_date), end_date: dateOnly(activity.end_date),
       planned_quantity: plannedQty, unit: activity.unit || '', milestone,
       milestone_weight_pct: toNum(activity.milestone_weight_pct), drives_milestone: !!activity.drives_milestone,
-      legacy_planned: {
-        work: activity.planned_work || '', manpower: activity.planned_manpower || '',
-        equipment: activity.planned_equipment || '', materials: activity.planned_materials || '',
-      },
     },
     progress: {
       claimed_pct: claimedPct, certified_pct: certifiedPct, planned_today_pct: plannedToday,

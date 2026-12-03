@@ -27,13 +27,23 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
   assert.match(dashboard, /<div><small>Activity coverage<\/small>/);
 });
 
-test('milestone information is shown in the activity card overview', () => {
+test('activity progress and milestone metadata are not duplicated', () => {
   const dashboard = scripts.join('\n');
   assert.match(dashboard, /csec\('milestone', 'Milestone'/);
   assert.match(dashboard, /Milestone share/);
   assert.match(dashboard, /Milestone dates/);
-  assert.match(dashboard, /<div class="pe-label">Certified<\/div>/);
+  assert.match(dashboard, /kpi\('Claimed', `\$\{progress\}%`\)/);
+  assert.match(dashboard, /kpi\('Certified', `\$\{certified\}%`/);
+  assert.doesNotMatch(dashboard, /Counts for \$\{Number\(activity\.milestone_weight_pct\)/);
   assert.doesNotMatch(dashboard, /csec\('milestone'[\s\S]*Open milestone progress/);
+});
+
+test('activity forms use only structured planned resources', () => {
+  assert.match(html, /Planned resources \(optional\)/);
+  assert.match(html, /data-pe2-resource-rows|id="pe2-resource-rows"/);
+  assert.doesNotMatch(html, /id="pe2-(work|manpower|equipment|materials)"/);
+  assert.doesNotMatch(html, /name="planned_(work|manpower|equipment|materials)"/);
+  assert.doesNotMatch(html, /Structured planned resources|Structured resources/);
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
@@ -213,7 +223,6 @@ test('report overview uses the activity-report endpoint payload contract', () =>
     activity: {
       id: 9, title: 'Bridge footing', description: 'Footings', done_when: 'Complete all pours',
       start_date: '2026-11-01', end_date: '2026-11-05', unit: 'm3', activity_type: 'quantity', planned_quantity: 100,
-      legacy_planned: { work: 'Excavate and pour', manpower: '4 crew', equipment: 'Excavator', materials: 'Concrete' },
     },
     as_of_date: '2026-11-03',
     viewer: { mode: 'consultant', side: 'Consultant' },
@@ -253,11 +262,12 @@ test('report overview uses the activity-report endpoint payload contract', () =>
   assert.doesNotMatch(html, /pe-fold|Show \d+ more/);
   assert.match(html, /Summary/);
   assert.match(html, /Activity details/);
-  for (const section of ['Plan details', 'Progress against plan', 'Quantities', 'Daily log',
+  for (const section of ['Progress against plan', 'Quantities', 'Daily log',
     'Planned versus used resources', 'Quality / checks', 'Delays', 'Safety', 'Photos',
     'Attachments', 'Next period', 'Certificates']) {
     assert.ok(html.includes(section), `report section missing: ${section}`);
   }
+  assert.doesNotMatch(html, /Plan details|Planned manpower|Planned equipment/);
   const clientReport = {
     ...report,
     viewer: { mode: 'client', side: 'Client' },
