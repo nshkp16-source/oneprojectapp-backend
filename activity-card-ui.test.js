@@ -45,6 +45,18 @@ test('activity forms use only structured planned resources', () => {
   assert.doesNotMatch(html, /name="planned_(work|manpower|equipment|materials)"/);
   assert.doesNotMatch(html, /Structured planned resources|Structured resources/);
 });
+
+test('activity and task edits open their familiar forms and save through update routes', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /async function _peOpenAddForm\(activityId = null\)/);
+  assert.match(dashboard, /_peOpenAddForm\(recordId\)/);
+  assert.match(dashboard, /editing\s*\?\s*`\$\{API\}\/planning-execution\/\$\{encodeURIComponent\(editing\.activity\.id\)\}\/plan`/);
+  assert.match(dashboard, /async function _wcOpenCreateForm\(taskId = null, taskForEdit = null\)/);
+  assert.match(dashboard, /_wcOpenCreateForm\(recordId, task\)/);
+  assert.match(dashboard, /method:\s*'PUT',\s*body:\s*form/);
+  assert.match(dashboard, /Its activity link and progress measure stay unchanged/);
+  assert.doesNotMatch(dashboard, /data-wf-edit-plan|wc-ed-title-/);
+});
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
   '_peDownloadActivityReportPdf',
