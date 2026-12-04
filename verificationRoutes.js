@@ -9,6 +9,8 @@
 //      At 100%, a consultant may close the activity directly after checking that no rework remains.
 //   4. A verified completion also closes the activity (and its tasks). If the consultant lists snags, the
 //      activity closes automatically when the last snag is closed.
+//   5. A consultant leader may append a revision, including rejection; rejected certification falls back
+//      to the prior still-valid certificate while the original decision remains in the audit history.
 //
 // Wiring in server.js:
 //
@@ -62,7 +64,18 @@ export async function closeIfCertified(client, activityId, actor, { allowProgres
   const certified = allowProgressCertificate
     ? Number(act.certified_progress_pct) >= 100
     : (await client.query(
-      `SELECT 1 FROM activity_verifications WHERE activity_id = $1 AND kind = 'completion' AND status IN ('verified','verified_with_changes') LIMIT 1`, [activityId])).rows.length > 0;
+      `SELECT 1
+       FROM activity_verifications v
+       LEFT JOIN LATERAL (
+         SELECT revised_status
+         FROM activity_verification_decision_revisions
+         WHERE verification_id = v.id
+         ORDER BY changed_at DESC, id DESC
+         LIMIT 1
+       ) revision ON TRUE
+       WHERE v.activity_id = $1 AND v.kind = 'completion'
+         AND COALESCE(revision.revised_status, v.status) IN ('verified','verified_with_changes')
+       LIMIT 1`, [activityId])).rows.length > 0;
   if (!certified) return false;
   const open = (await client.query(`SELECT 1 FROM rework_items WHERE activity_id = $1 AND status <> 'closed' LIMIT 1`, [activityId])).rows.length > 0;
   if (open) return false;
@@ -773,63 +786,121 @@ export function registerVerificationRoutes(app, deps) {
       const { user_id: userId, role } = req.user;
       if (!leaderOn(role, 'Consultant')) throw new HttpError(403, 'Only consultant leaders and PMs can revise a verification decision.');
       const reason = String(req.body?.reason || '').trim();
-      const certifiedProgress = Number(req.body?.certified_progress_pct);
       if (!reason) throw new HttpError(400, 'A reason is required to revise a decision.');
-      if (!Number.isFinite(certifiedProgress) || certifiedProgress < 0 || certifiedProgress > 100)
-        throw new HttpError(400, 'certified_progress_pct must be between 0 and 100.');
+      const requestedStatus = req.body?.status == null ? '' : String(req.body.status);
+      if (requestedStatus && !['verified', 'verified_with_changes', 'rejected'].includes(requestedStatus))
+        throw new HttpError(400, 'status must be verified, verified_with_changes, or rejected.');
 
       client = await pool.connect();
       await client.query('BEGIN');
       const verification = (await client.query(
         `SELECT * FROM activity_verifications WHERE id = $1 FOR UPDATE`, [req.params.id])).rows[0];
       if (!verification) throw new HttpError(404, 'Verification not found.');
-      if (!['verified', 'verified_with_changes'].includes(verification.status))
+      const priorRevision = (await client.query(
+        `SELECT revised_status, revised_certified_pct
+         FROM activity_verification_decision_revisions
+         WHERE verification_id = $1 ORDER BY changed_at DESC, id DESC LIMIT 1`, [verification.id])).rows[0];
+      const currentStatus = priorRevision?.revised_status || verification.status;
+      if (!['verified', 'verified_with_changes'].includes(currentStatus))
         throw new HttpError(409, 'Only a verified decision can be revised.');
-      if (certifiedProgress > Number(verification.claimed_progress_pct))
-        throw new HttpError(400, 'Revised certified progress cannot exceed the contractor’s claimed progress.');
       if (!(await isMember(deps, verification.project_id, userId, role)))
         throw new HttpError(403, 'You are not a member of this project.');
       const laterDecision = (await client.query(
-        `SELECT 1 FROM activity_verifications
-         WHERE activity_id = $1 AND id <> $2
-           AND status IN ('verified', 'verified_with_changes')
-           AND (decided_at > $3 OR (decided_at = $3 AND id > $2))
+        `SELECT 1
+         FROM activity_verifications v
+         LEFT JOIN LATERAL (
+           SELECT revised_status
+           FROM activity_verification_decision_revisions
+           WHERE verification_id = v.id
+           ORDER BY changed_at DESC, id DESC
+           LIMIT 1
+         ) revision ON TRUE
+         WHERE v.activity_id = $1 AND v.id <> $2
+           AND COALESCE(revision.revised_status, v.status) IN ('verified', 'verified_with_changes')
+           AND (v.decided_at > $3 OR (v.decided_at = $3 AND v.id > $2))
          LIMIT 1`, [verification.activity_id, verification.id, verification.decided_at])).rows.length > 0;
       if (laterDecision)
         throw new HttpError(409, 'Revise the latest verified decision for this activity first.');
 
       const activity = await loadActivity(client, verification.activity_id, true);
-      const priorRevision = (await client.query(
-        `SELECT revised_status, revised_certified_pct
-         FROM activity_verification_decision_revisions
-         WHERE verification_id = $1 ORDER BY changed_at DESC, id DESC LIMIT 1`, [verification.id])).rows[0];
-      const previousStatus = priorRevision?.revised_status || verification.status;
+      if (!activity) throw new HttpError(404, 'Activity not found.');
+      const previousStatus = currentStatus;
       const previousCertified = priorRevision?.revised_certified_pct ?? verification.certified_progress_pct;
-      const revisedStatus = certifiedProgress < Number(verification.claimed_progress_pct)
-        ? 'verified_with_changes' : 'verified';
+      const claimedProgress = Number(verification.claimed_progress_pct);
+      let revisedStatus = requestedStatus;
+      let revisedCertifiedProgress = null;
+      if (!revisedStatus) {
+        const certifiedProgress = Number(req.body?.certified_progress_pct);
+        if (!Number.isFinite(certifiedProgress) || certifiedProgress < 0 || certifiedProgress > 100)
+          throw new HttpError(400, 'certified_progress_pct must be between 0 and 100.');
+        if (certifiedProgress > claimedProgress)
+          throw new HttpError(400, 'Revised certified progress cannot exceed the contractor’s claimed progress.');
+        revisedStatus = certifiedProgress < claimedProgress ? 'verified_with_changes' : 'verified';
+        revisedCertifiedProgress = certifiedProgress;
+      } else if (revisedStatus === 'rejected') {
+        revisedCertifiedProgress = null;
+      } else if (revisedStatus === 'verified') {
+        revisedCertifiedProgress = claimedProgress;
+      } else {
+        revisedCertifiedProgress = Number(req.body?.certified_progress_pct);
+        if (!Number.isFinite(revisedCertifiedProgress) || revisedCertifiedProgress < 0 || revisedCertifiedProgress >= claimedProgress)
+          throw new HttpError(400, 'A revised decision with changes must certify less than the contractor’s claimed progress.');
+      }
       const revision = (await client.query(
         `INSERT INTO activity_verification_decision_revisions
            (project_id, verification_id, previous_status, previous_certified_pct, revised_status,
             revised_certified_pct, reason, changed_by_id, changed_by_role)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
         [verification.project_id, verification.id, previousStatus, previousCertified, revisedStatus,
-         certifiedProgress, reason, userId, role])).rows[0];
+         revisedCertifiedProgress, reason, userId, role])).rows[0];
 
-      if (certifiedProgress < 100) {
+      if (revisedStatus === 'verified_with_changes') {
         await client.query(
           `INSERT INTO rework_items
              (project_id, activity_id, verification_id, kind, reason, raised_by_id, raised_by_role,
               certified_progress_pct, previous_certified_progress_pct)
            VALUES ($1,$2,$3,'snag',$4,$5,$6,$7,$8)`,
           [verification.project_id, activity.id, verification.id, reason, userId, role,
-             certifiedProgress, Number(activity.certified_progress_pct) || 0]);
-        if (activity.status === 'closed') {
-          await client.query(
-            `UPDATE planning_execution SET status = 'completed', closed_at = NULL, closed_by_id = NULL,
-                    closed_by_role = NULL, actual_end = NULL, updated_at = NOW() WHERE id = $1`, [activity.id]);
-        }
+             revisedCertifiedProgress, Number(activity.certified_progress_pct) || 0]);
       }
-      const effectiveProgress = await certifiedProgressWithSnagCaps(client, activity.id, certifiedProgress);
+      let effectiveProgress = revisedCertifiedProgress;
+      if (revisedStatus === 'rejected') {
+        const previousCertificate = (await client.query(
+          `SELECT CASE
+                    WHEN revision.id IS NULL THEN v.certified_progress_pct
+                    ELSE revision.revised_certified_pct
+                  END AS certified_progress_pct
+           FROM activity_verifications v
+           LEFT JOIN LATERAL (
+             SELECT id, revised_status, revised_certified_pct
+             FROM activity_verification_decision_revisions
+             WHERE verification_id = v.id
+             ORDER BY changed_at DESC, id DESC
+             LIMIT 1
+           ) revision ON TRUE
+           WHERE v.activity_id = $1 AND v.id <> $2
+             AND COALESCE(revision.revised_status, v.status) IN ('verified', 'verified_with_changes')
+             AND (v.decided_at < $3 OR (v.decided_at = $3 AND v.id < $2))
+           ORDER BY v.decided_at DESC, v.id DESC
+           LIMIT 1`, [verification.activity_id, verification.id, verification.decided_at])).rows[0];
+        effectiveProgress = Number(previousCertificate?.certified_progress_pct) || 0;
+      }
+      effectiveProgress = await certifiedProgressWithSnagCaps(client, activity.id, effectiveProgress);
+      const shouldReopen = activity.status === 'closed'
+        && (effectiveProgress < 100 || (revisedStatus === 'rejected' && verification.kind === 'completion'));
+      if (shouldReopen) {
+        await client.query(
+          `UPDATE planning_execution
+           SET status = CASE WHEN progress_pct >= 100 THEN 'completed' ELSE 'ongoing' END,
+               closed_at = NULL, closed_by_id = NULL,
+               closed_by_role = NULL, actual_end = NULL, updated_at = NOW()
+           WHERE id = $1`, [activity.id]);
+        await client.query(
+          `UPDATE workspace_work_center
+           SET status = 'ongoing', closed_at = NULL, closed_by_id = NULL,
+               closed_by_role = NULL, updated_at = NOW()
+           WHERE activity_id = $1 AND status = 'closed'`, [activity.id]);
+      }
       await client.query(
         `UPDATE planning_execution SET certified_progress_pct = $2, certified_at = NOW(), updated_at = NOW() WHERE id = $1`,
         [activity.id, effectiveProgress]);
@@ -841,12 +912,17 @@ export function registerVerificationRoutes(app, deps) {
         projectId: verification.project_id,
         entityId: verification.id,
         entityType: 'activity_verification',
-        message: `The consultant revised the certified progress for "${activity.title}" to ${effectiveProgress}%.`,
+        message: revisedStatus === 'rejected'
+          ? `The consultant rejected the previous verification decision for "${activity.title}". Certified progress reverted to ${effectiveProgress}%.`
+          : `The consultant revised the certified progress for "${activity.title}" to ${effectiveProgress}%.`,
         actorId: userId,
         actorRole: role,
         recipients: await leadersOf(deps, verification.project_id, 'Contractor'),
       });
-      return res.json({ success: true, revision, certified_progress_pct: effectiveProgress, milestone });
+      return res.json({
+        success: true, revision, decision_status: revisedStatus,
+        certified_progress_pct: effectiveProgress, milestone,
+      });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       return fail(res, err, 'POST /api/verifications/:id/revise:');
@@ -866,8 +942,15 @@ export function registerVerificationRoutes(app, deps) {
       const verifications = (await pool.query(
         `SELECT v.*, (v.status = 'pending' AND v.respond_by < CURRENT_DATE) AS overdue, ${SEEN_SQL},
                 COALESCE((SELECT json_agg(s ORDER BY s.order_no) FROM verification_signers s WHERE s.verification_id = v.id), '[]') AS signers,
-                COALESCE((SELECT json_agg(r ORDER BY r.changed_at) FROM activity_verification_decision_revisions r WHERE r.verification_id = v.id), '[]') AS decision_revisions
+                COALESCE((SELECT json_agg(r ORDER BY r.changed_at, r.id) FROM activity_verification_decision_revisions r WHERE r.verification_id = v.id), '[]') AS decision_revisions
          FROM activity_verifications v WHERE v.activity_id = $1 ORDER BY v.id DESC`, [act.id])).rows;
+      for (const item of verifications) {
+        const latestRevision = item.decision_revisions[item.decision_revisions.length - 1];
+        item.effective_status = latestRevision?.revised_status || item.status;
+        item.effective_certified_progress_pct = latestRevision
+          ? latestRevision.revised_certified_pct
+          : item.certified_progress_pct;
+      }
       const rework = (await pool.query(`SELECT * FROM rework_items WHERE activity_id = $1 ORDER BY id DESC`, [act.id])).rows;
       const consultantView = s === 'Consultant' || (member && (await pool.query(
         `SELECT 1 FROM team_member_assignments WHERE project_id = $1 AND team_member_id = $2 AND assigned_part = 'Consultant' LIMIT 1`,
@@ -928,17 +1011,31 @@ export function registerVerificationRoutes(app, deps) {
       const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 25));
       const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
       const rows = (await pool.query(
-        `SELECT v.*, pe.title AS activity_title, pe.unit AS activity_unit, st.title AS stage_title, ${SEEN_SQL}
+        `SELECT v.*, pe.title AS activity_title, pe.unit AS activity_unit, st.title AS stage_title, ${SEEN_SQL},
+                COALESCE(revision.revised_status, v.status) AS effective_status,
+                CASE WHEN revision.id IS NULL THEN v.certified_progress_pct ELSE revision.revised_certified_pct END
+                  AS effective_certified_progress_pct
          FROM activity_verifications v JOIN planning_execution pe ON pe.id = v.activity_id
          LEFT JOIN task_stages st ON st.id = v.stage_id
+         LEFT JOIN LATERAL (
+           SELECT id, revised_status, revised_certified_pct
+           FROM activity_verification_decision_revisions
+           WHERE verification_id = v.id
+           ORDER BY changed_at DESC, id DESC
+           LIMIT 1
+         ) revision ON TRUE
          WHERE v.project_id = $1 AND v.status <> 'pending'
            AND ($2 = 'Consultant' OR $2 = 'Contractor'
                 OR EXISTS (SELECT 1 FROM verification_signers x WHERE x.verification_id = v.id AND x.signer_role = 'TeamMember' AND x.signer_user_id = $3))
-           AND ($4::text IS NULL OR v.status = $4::text)
+           AND ($4::text IS NULL OR COALESCE(revision.revised_status, v.status) = $4::text)
            AND ($5::text IS NULL OR pe.title ILIKE $5::text OR v.request_note ILIKE $5::text
                 OR v.decision_reason ILIKE $5::text OR REPLACE(v.kind, '_', ' ') ILIKE $5::text)
          ORDER BY COALESCE(v.decided_at, v.requested_at) DESC, v.id DESC
          LIMIT $6 OFFSET $7`, [projectId, s || 'TeamMember', userId, status || null, like, limit + 1, offset])).rows;
+      for (const row of rows) {
+        row.status = row.effective_status;
+        row.certified_progress_pct = row.effective_certified_progress_pct;
+      }
       const consultantView = s === 'Consultant' || (role === 'TeamMember' && (await pool.query(
         `SELECT 1 FROM team_member_assignments WHERE project_id = $1 AND team_member_id = $2 AND assigned_part = 'Consultant' LIMIT 1`,
         [projectId, userId])).rows.length > 0);

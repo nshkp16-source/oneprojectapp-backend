@@ -206,6 +206,37 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.doesNotMatch(client, /Claimed 65%|Private task|Private report|data-pe-tab="tasks"/);
 });
 
+test('consultant can revise a certificate to rejection, and rejected revisions cannot be revised again', () => {
+  const card = {
+    viewer_side: 'Consultant',
+    activity: { id: 1, title: 'Foundation', side: 'Contractor', drives_milestone: true, activity_type: 'percentage' },
+    tasks: [],
+    progress_reports: [],
+  };
+  const verified = render(card, 'ConsultantPM', {
+    verifications: [{
+      id: 31, status: 'verified', effective_status: 'verified', kind: 'progress',
+      claimed_progress_pct: 60, certified_progress_pct: 60, decision_revisions: [],
+    }],
+    rework: [],
+  });
+  assert.match(verified, /data-pe-revise-status/);
+  assert.match(verified, /option value="rejected">Reject decision/);
+  assert.match(verified, /data-pe-revise-certified-field/);
+
+  const rejected = render(card, 'ConsultantPM', {
+    verifications: [{
+      id: 31, status: 'verified', effective_status: 'rejected', effective_certified_progress_pct: null,
+      kind: 'progress', claimed_progress_pct: 60, certified_progress_pct: 60,
+      decision_revisions: [{ revised_status: 'rejected', revised_certified_pct: null, reason: 'Rejected.' }],
+    }],
+    rework: [],
+  });
+  assert.match(rejected, />rejected</);
+  assert.doesNotMatch(rejected, /data-pe-form="revise"/);
+  assert.match(rejected, /Rejected by consultant/);
+});
+
 test('report overview uses the activity-report endpoint payload contract', () => {
   const context = {
     window: { currentUserRole: 'ConsultantPM', currentUserId: 8 },

@@ -143,10 +143,20 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
   }
 
   const latestCert = new Map((drivers.length ? (await client.query(
-    `SELECT DISTINCT ON (activity_id) activity_id, id, certificate_no, certification_note, decided_at
-     FROM activity_verifications
-     WHERE activity_id = ANY($1::int[]) AND status IN ('verified', 'verified_with_changes') AND certificate_no IS NOT NULL
-     ORDER BY activity_id, decided_at DESC, id DESC`, [drivers.map((a) => a.id)])).rows : []).map((row) => [row.activity_id, row]));
+    `SELECT DISTINCT ON (v.activity_id)
+            v.activity_id, v.id, v.certificate_no, v.certification_note, v.decided_at
+     FROM activity_verifications v
+     LEFT JOIN LATERAL (
+       SELECT revised_status
+       FROM activity_verification_decision_revisions
+       WHERE verification_id = v.id
+       ORDER BY changed_at DESC, id DESC
+       LIMIT 1
+     ) revision ON TRUE
+     WHERE v.activity_id = ANY($1::int[])
+       AND COALESCE(revision.revised_status, v.status) IN ('verified', 'verified_with_changes')
+       AND v.certificate_no IS NOT NULL
+     ORDER BY v.activity_id, v.decided_at DESC, v.id DESC`, [drivers.map((a) => a.id)])).rows : []).map((row) => [row.activity_id, row]));
 
   const derived = milestoneDerivedProgress(acts);
   const effective = effectiveMilestoneProgress({ derived, override: ms.override_pct, breakdownOpen: !!open });
@@ -1101,6 +1111,12 @@ function registerActivityRoutes(app, deps) {
       throw new HttpError(403, 'Only a leader on this activity’s side can delete it.');
     if (!(await isMember(deps, projectId, userId, role)))
       throw new HttpError(403, 'You are not a member of this project.');
+    const decided = (await db.query(
+      `SELECT 1 FROM activity_verifications
+       WHERE activity_id = $1 AND status IN ('verified', 'verified_with_changes', 'rejected')
+       LIMIT 1`, [activity.id])).rows.length > 0;
+    if (decided)
+      throw new HttpError(409, 'This activity has permanent verification history and cannot be deleted.');
   }
 
   app.get('/api/planning-execution/:activityId/delete-preview', authenticateToken, async (req, res) => {

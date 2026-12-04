@@ -78,11 +78,23 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
     pool.query(
       `SELECT kind, reason, status, raised_at, closed_at FROM rework_items WHERE activity_id = $1 ORDER BY raised_at`, [activityId]),
     pool.query(
-      `SELECT id, kind, cut_off_date, status, claimed_progress_pct, certified_progress_pct, certification_note,
+      `SELECT v.id, v.kind, v.cut_off_date,
+              COALESCE(revision.revised_status, v.status) AS effective_status,
+              v.claimed_progress_pct,
+              CASE WHEN revision.id IS NULL THEN v.certified_progress_pct ELSE revision.revised_certified_pct END
+                AS effective_certified_progress_pct,
+              v.certification_note,
               certificate_no, decision_reason, decided_at, decided_by_role
-       FROM activity_verifications
-       WHERE activity_id = $1 AND status IN ('verified', 'verified_with_changes', 'rejected')
-       ORDER BY decided_at, id`, [activityId]),
+       FROM activity_verifications v
+       LEFT JOIN LATERAL (
+         SELECT id, revised_status, revised_certified_pct
+         FROM activity_verification_decision_revisions
+         WHERE verification_id = v.id
+         ORDER BY changed_at DESC, id DESC
+         LIMIT 1
+       ) revision ON TRUE
+       WHERE v.activity_id = $1 AND v.status IN ('verified', 'verified_with_changes', 'rejected')
+       ORDER BY v.decided_at, v.id`, [activityId]),
     pool.query(
       `SELECT id, task_id, resource_type, name, planned_quantity, unit, planned_hours
        FROM planned_resources WHERE activity_id = $1 ORDER BY id`, [activityId]),
@@ -217,7 +229,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
 
   // ── certificates and what still needs verification ────────────────────────
   const decided = certificates.rows;
-  const certified = decided.filter((c) => c.status === 'verified' || c.status === 'verified_with_changes');
+  const certified = decided.filter((c) => c.effective_status === 'verified' || c.effective_status === 'verified_with_changes');
   const lastCertified = certified[certified.length - 1] || null;
   const sinceDate = lastCertified ? dateOnly(lastCertified.cut_off_date || lastCertified.decided_at) : null;
   const sinceReports = approved.filter((r) => !sinceDate || dateOnly(r.report_date) > sinceDate);
@@ -278,9 +290,10 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       open_request_id: openRequest ? openRequest.id : null,
     },
     certificates: decided.map((c) => ({
-      verification_id: c.id, certificate_no: c.certificate_no, kind: c.kind, status: c.status,
+      verification_id: c.id, certificate_no: c.certificate_no, kind: c.kind, status: c.effective_status,
       decided_at: c.decided_at, decided_by_role: c.decided_by_role,
-      claimed_pct: toNum(c.claimed_progress_pct), certified_pct: c.certified_progress_pct == null ? null : toNum(c.certified_progress_pct),
+      claimed_pct: toNum(c.claimed_progress_pct),
+      certified_pct: c.effective_certified_progress_pct == null ? null : toNum(c.effective_certified_progress_pct),
       note: c.certification_note || '', reason: c.decision_reason || '',
     })),
   };

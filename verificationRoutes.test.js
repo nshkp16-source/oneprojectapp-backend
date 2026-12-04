@@ -364,6 +364,19 @@ test('completion: needs 100% and no open rework; snags keep the activity open un
   const revisedClosed = await call('PUT', `/api/rework/${revisionSnag.id}/close`, cons, {});
   assert.equal(revisedClosed.body.activity_closed, true);
   assert.equal(Number((await q(`SELECT certified_progress_pct FROM planning_execution WHERE id=$1`, [act.id]))[0].certified_progress_pct), 100);
+  const rejected = await call('POST', `/api/verifications/${req.body.verification.id}/revise`, cons, {
+    status: 'rejected', reason: 'The completion evidence does not support certification.',
+  });
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  assert.equal(rejected.body.decision_status, 'rejected');
+  assert.equal(Number(rejected.body.certified_progress_pct), 50);
+  assert.equal(Number(rejected.body.milestone.progress_pct), 50);
+  const [reopened] = await q(`SELECT status, closed_at, closed_by_id FROM planning_execution WHERE id=$1`, [act.id]);
+  assert.equal(reopened.status, 'completed');
+  assert.equal(reopened.closed_at, null);
+  assert.equal(reopened.closed_by_id, null);
+  assert.deepEqual((await q(`SELECT DISTINCT status FROM workspace_work_center WHERE activity_id=$1`, [act.id]))
+    .map((item) => item.status), ['ongoing']);
 });
 
 test('consultant can close a driving activity from 100% certified progress without a separate completion request', async () => {
@@ -491,4 +504,66 @@ test('read receipts, unread markers and history', async () => {
   const h3 = (await hist(leader, '&status=withdrawn')).body.history.find((v) => v.id === req3.body.verification.id);
   assert.equal(h3.status, 'withdrawn');
   assert.equal(h3.seen_at, null);
+});
+
+test('a revised rejection reverses the latest certificate and preserves the earlier certified progress', async () => {
+  const created = await call('POST', '/api/planning-execution/create-with-tasks', leader, {
+    ...common, title: 'Revised rejection', activity_type: 'percentage',
+    tasks: [{ title: 'Measured work', assigned_members: [{ id: 101 }] }],
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const activity = created.body.activity;
+  const task = created.body.tasks[0];
+  const submitProgress = async (date, progressPct) => {
+    const submitted = await report(m(101), { taskId: task.id, reportDate: date, progressPct });
+    assert.equal(submitted.status, 201, JSON.stringify(submitted.body));
+    const validated = await approve(submitted.body.entry.id);
+    assert.equal(validated.status, 200, JSON.stringify(validated.body));
+  };
+  const decide = async (note) => {
+    const request = await call('POST', `/api/activities/${activity.id}/verifications`, leader, {});
+    assert.equal(request.status, 201, JSON.stringify(request.body));
+    const decision = await call('PUT', `/api/verifications/${request.body.verification.id}/decide`, cons, {
+      certification_note: note, status: 'verified', skip_inspectors: 'true',
+    });
+    assert.equal(decision.status, 200, JSON.stringify(decision.body));
+    return request.body.verification.id;
+  };
+
+  await submitProgress('2026-03-20', 25);
+  await decide('First measured portion checked.');
+  await submitProgress('2026-03-21', 50);
+  const latestVerificationId = await decide('Additional measured portion checked.');
+
+  const revised = await call('POST', `/api/verifications/${latestVerificationId}/revise`, cons, {
+    status: 'rejected', reason: 'The additional portion was measured incorrectly.',
+  });
+  assert.equal(revised.status, 200, JSON.stringify(revised.body));
+  assert.equal(revised.body.decision_status, 'rejected');
+  assert.equal(Number(revised.body.certified_progress_pct), 25);
+  assert.equal(Number((await q(`SELECT certified_progress_pct FROM planning_execution WHERE id=$1`, [activity.id]))[0].certified_progress_pct), 25);
+  assert.equal((await q(
+    `SELECT revised_status FROM activity_verification_decision_revisions
+     WHERE verification_id=$1 ORDER BY changed_at DESC, id DESC LIMIT 1`, [latestVerificationId]))[0].revised_status, 'rejected');
+
+  const onCard = (await call('GET', `/api/activities/${activity.id}/verifications`, leader)).body.verifications
+    .find((item) => item.id === latestVerificationId);
+  assert.equal(onCard.effective_status, 'rejected');
+  assert.equal(onCard.effective_certified_progress_pct, null);
+  assert.equal((await call(
+    'GET', `/api/planning-execution/${activity.id}/delete-preview?projectId=1`, leader,
+  )).status, 409);
+  const activityReport = await call(
+    'GET', `/api/planning-execution/${activity.id}/activity-report?projectId=1`, leader,
+  );
+  assert.equal(activityReport.status, 200, JSON.stringify(activityReport.body));
+  assert.equal(activityReport.body.certificates.find((item) => item.verification_id === latestVerificationId).status, 'rejected');
+  const rejectedHistory = await call('GET', '/api/verifications/history?projectId=1&status=rejected', leader);
+  assert.equal(rejectedHistory.status, 200, JSON.stringify(rejectedHistory.body));
+  assert.ok(rejectedHistory.body.history.some((item) => item.id === latestVerificationId));
+  assert.equal((await call('GET', `/api/verifications/history?projectId=1&status=verified`, leader)).body.history
+    .some((item) => item.id === latestVerificationId), false);
+  assert.equal((await call('POST', `/api/verifications/${latestVerificationId}/revise`, cons, {
+    status: 'verified', reason: 'Try to revise a rejected decision.',
+  })).status, 409);
 });
