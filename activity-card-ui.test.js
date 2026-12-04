@@ -55,6 +55,8 @@ test('activity and task edits open their familiar forms and save through update 
   assert.match(dashboard, /_wcOpenCreateForm\(recordId, task\)/);
   assert.match(dashboard, /method:\s*'PUT',\s*body:\s*form/);
   assert.match(dashboard, /Its activity link and progress measure stay unchanged/);
+  assert.match(dashboard, /class="rc-btn" data-wf-open-edit>Edit activity<\/button>/);
+  assert.match(dashboard, /<div class="pe-primary-bar">\$\{primaryAction\}\$\{editAction\}<\/div>/);
   assert.doesNotMatch(dashboard, /data-wf-edit-plan|wc-ed-title-/);
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
