@@ -53,6 +53,7 @@ test('activity and task edits open their familiar forms and save through update 
   assert.match(dashboard, /editing\s*\?\s*`\$\{API\}\/planning-execution\/\$\{encodeURIComponent\(editing\.activity\.id\)\}\/plan`/);
   assert.match(dashboard, /async function _wcOpenCreateForm\(taskId = null, taskForEdit = null\)/);
   assert.match(dashboard, /_wcOpenCreateForm\(recordId, task\)/);
+  assert.match(dashboard, /class="rc-btn" data-action="wc-edit-task">Edit task<\/button>/);
   assert.match(dashboard, /method:\s*'PUT',\s*body:\s*form/);
   assert.match(dashboard, /Its activity link and progress measure stay unchanged/);
   assert.match(dashboard, /class="rc-btn" data-wf-open-edit>Edit activity<\/button>/);
