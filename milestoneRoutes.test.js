@@ -58,6 +58,7 @@ let act, task;
 const ms = async (id = 1) => (await q(`SELECT progress_source, progress_pct, derived_progress_pct, override_pct FROM milestones WHERE id=$1`, [id]))[0];
 
 test('fixture: one linked activity, fully reported and verified, so the milestone is derived at 100%', async () => {
+  assert.equal((await call('POST', '/api/milestones/baseline/2/progress-request', cons, {})).status, 403);
   const r = await call('POST', '/api/planning-execution/create-with-tasks', leader, { ...common, title: 'Excavation', activity_type: 'quantity', planned_quantity: 400, unit: 'm3', baseline_milestone_id: 1,
     tasks: [{ title: 'All', assigned_members: [{ id: 101 }] }] });
   assert.equal(r.status, 201, JSON.stringify(r.body)); act = r.body.activity; task = r.body.tasks[0];
