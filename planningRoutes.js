@@ -1689,7 +1689,7 @@ function registerMilestoneRoutes(app, deps) {
       const kind = kindOf(req.params.kind);
       const milestone = MILESTONE[kind];
       const row = (await pool.query(
-        `SELECT id, project_id, title, progress_source FROM ${milestone.table} WHERE id = $1`,
+        `SELECT id, project_id, title, progress_source, activity_status FROM ${milestone.table} WHERE id = $1`,
         [parseInt(req.params.id, 10)])).rows[0];
       if (!row) throw new HttpError(404, 'Milestone not found.');
       const projectId = parseInt(row.project_id, 10);
@@ -1699,6 +1699,8 @@ function registerMilestoneRoutes(app, deps) {
         throw new HttpError(409, 'This project has no consultant assigned.');
       if (row.progress_source === 'activities')
         throw new HttpError(409, 'This milestone already gets progress from its activities.');
+      if (row.activity_status === 'completed')
+        throw new HttpError(409, 'A completed milestone does not need progress-entry permission.');
       const note = String(req.body?.note || '').trim();
       if (note.length > 500) throw new HttpError(400, 'The note cannot exceed 500 characters.');
       const recipients = await leadersOf(projectId, 'Consultant');
@@ -1717,10 +1719,123 @@ function registerMilestoneRoutes(app, deps) {
       }
 
       await tell(projectId, request.id, 'milestone_progress_request',
-        `The contractor asked the consultant to record progress for milestone "${row.title}".${note ? ` Note: ${note}` : ''}`,
+        `The contractor requested permission to enter progress for milestone "${row.title}".${note ? ` Note: ${note}` : ''}`,
         { id: userId, role }, 'Consultant');
       return res.status(201).json({ success: true, request });
     } catch (err) { return fail(res, err, 'POST milestone progress request:'); }
+  });
+
+  app.put('/api/milestone-progress-requests/:id/decision', authenticateToken, requireProjectLifecycleWrite, async (req, res) => {
+    if (!consultantLeader(req.user.role))
+      return fail(res, new HttpError(403, 'Only consultant leaders and PMs can decide milestone progress requests.'), 'PUT milestone progress request decision:');
+    const decision = String(req.body?.decision || '');
+    if (!['grant_milestone', 'grant_project', 'rejected'].includes(decision))
+      return fail(res, new HttpError(400, 'A valid progress permission decision is required.'), 'PUT milestone progress request decision:');
+    const requestId = parseInt(req.params.id, 10);
+    if (!Number.isSafeInteger(requestId) || requestId < 1)
+      return fail(res, new HttpError(400, 'A valid progress request ID is required.'), 'PUT milestone progress request decision:');
+    const note = String(req.body?.note || '').trim();
+    if (note.length > 500)
+      return fail(res, new HttpError(400, 'The decision note cannot exceed 500 characters.'), 'PUT milestone progress request decision:');
+
+    let client;
+    let result;
+    try {
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const request = (await client.query(
+        'SELECT * FROM milestone_progress_requests WHERE id = $1 FOR UPDATE',
+        [requestId])).rows[0];
+      if (!request) throw new HttpError(404, 'Progress request not found.');
+      const projectId = parseInt(request.project_id, 10);
+      if (!(await isMember(projectId, req.user.user_id, req.user.role)))
+        throw new HttpError(403, 'You are not a member of this project.');
+
+      const kind = request.baseline_milestone_id ? 'baseline' : 'additional';
+      const milestoneId = request.baseline_milestone_id || request.additional_milestone_id;
+      const milestoneTable = MILESTONE[kind].table;
+      const requestedMilestone = (await client.query(
+        `SELECT id, title, progress_source, activity_status
+         FROM ${milestoneTable} WHERE id = $1 AND project_id = $2::text FOR UPDATE`,
+        [milestoneId, String(projectId)])).rows[0];
+      if (!requestedMilestone) throw new HttpError(404, 'Requested milestone not found.');
+
+      let permittedMilestones = [];
+      if (decision !== 'rejected') {
+        const eligible = decision === 'grant_project'
+          ? (await client.query(
+            `SELECT id, 'baseline'::text AS kind FROM milestones
+             WHERE project_id = $1::text AND COALESCE(progress_source, 'manual') = 'manual'
+               AND activity_status IS DISTINCT FROM 'completed'
+             UNION ALL
+             SELECT id, 'additional'::text AS kind FROM additional_milestones
+             WHERE project_id = $1::text AND COALESCE(progress_source, 'manual') = 'manual'
+               AND activity_status IS DISTINCT FROM 'completed'`,
+            [String(projectId)])).rows
+          : [{ id: requestedMilestone.id, kind }];
+        const requestedIsEligible = eligible.some((item) =>
+          item.kind === kind && String(item.id) === String(milestoneId));
+        if (!requestedIsEligible)
+          throw new HttpError(409, 'The requested milestone is completed or does not use manual progress.');
+        permittedMilestones = decision === 'grant_project' ? eligible : [eligible[0]];
+      }
+
+      await client.query(
+        `UPDATE milestone_progress_permissions
+         SET revoked_at = NOW(), revoked_by_id = $2, revoked_by_role = $3
+         WHERE request_id = $1 AND revoked_at IS NULL`,
+        [request.id, req.user.user_id, req.user.role]);
+      for (const permitted of permittedMilestones) {
+        await client.query(
+          `INSERT INTO milestone_progress_permissions
+             (project_id, request_id, baseline_milestone_id, additional_milestone_id, granted_by_id, granted_by_role)
+           VALUES ($1,$2,$3,$4,$5,$6)`,
+          [projectId, request.id,
+            permitted.kind === 'baseline' ? permitted.id : null,
+            permitted.kind === 'additional' ? permitted.id : null,
+            req.user.user_id, req.user.role]);
+      }
+
+      await client.query(
+        `INSERT INTO milestone_progress_request_decisions
+           (project_id, request_id, previous_decision, decision, decision_note, changed_by_id, changed_by_role)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+        [projectId, request.id, request.decision || null, decision, note || null, req.user.user_id, req.user.role]);
+      const updatedRequest = (await client.query(
+        `UPDATE milestone_progress_requests
+         SET decision = $2, decided_by_id = $3, decided_by_role = $4, decided_at = NOW(),
+             decision_note = $5,
+             status = CASE WHEN $2 = 'rejected' THEN 'cancelled' ELSE 'fulfilled' END,
+             fulfilled_at = CASE WHEN $2 = 'rejected' THEN NULL ELSE NOW() END
+         WHERE id = $1 RETURNING *`,
+        [request.id, decision, req.user.user_id, req.user.role, note || null])).rows[0];
+      await client.query('COMMIT');
+      result = {
+        projectId,
+        request: updatedRequest,
+        milestoneTitle: requestedMilestone.title,
+        permissionsGranted: permittedMilestones.length,
+      };
+    } catch (err) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return fail(res, err, 'PUT milestone progress request decision:');
+    } finally {
+      if (client) client.release();
+    }
+
+    const decisionMessage = decision === 'rejected'
+      ? `The consultant declined the request to enter progress for milestone "${result.milestoneTitle}".`
+      : decision === 'grant_project'
+        ? `The consultant granted contractor progress entry for eligible remaining milestones in the project, starting with "${result.milestoneTitle}".`
+        : `The consultant granted contractor progress entry for milestone "${result.milestoneTitle}".`;
+    await tell(result.projectId, result.request.id, 'milestone_progress_request',
+      `${decisionMessage}${note ? ` Note: ${note}` : ''}`,
+      { id: req.user.user_id, role: req.user.role }, 'Contractor');
+    return res.json({
+      success: true,
+      request: result.request,
+      permissionsGranted: result.permissionsGranted,
+    });
   });
 
   // List of the project's schedule milestones (baseline and additional) for the activity form.

@@ -2409,8 +2409,20 @@ async function projectHasSideMember(projectId, side) {
   return result.rows.length > 0;
 }
 
-async function contractorMustUseConsultantProgress(projectId, role) {
-  return wcSide(role) === 'Contractor' && projectHasSideMember(projectId, 'Consultant');
+async function contractorMustUseConsultantProgress(projectId, role, kind = null, milestoneId = null, db = pool) {
+  if (wcSide(role) !== 'Contractor' || !(await projectHasSideMember(projectId, 'Consultant'))) return false;
+  if (!kind || !milestoneId) return true;
+  const permissionColumn = kind === 'baseline' ? 'baseline_milestone_id' : 'additional_milestone_id';
+  const milestoneTable = kind === 'baseline' ? 'milestones' : 'additional_milestones';
+  const permission = await db.query(
+    `SELECT 1 FROM milestone_progress_permissions p
+     JOIN ${milestoneTable} m ON m.id = p.${permissionColumn}
+     WHERE p.project_id = $1 AND p.${permissionColumn} = $2 AND p.revoked_at IS NULL
+       AND COALESCE(m.progress_source, 'manual') = 'manual'
+       AND m.activity_status IS DISTINCT FROM 'completed'
+     LIMIT 1 FOR SHARE OF p`,
+    [projectId, milestoneId]);
+  return permission.rows.length === 0;
 }
 
 // =============================================================================
@@ -8358,14 +8370,24 @@ app.get('/api/get-schedule', authenticateToken, async (req, res) => {
       derivedByMilestone.get(key).push(entry);
     }
     const requestRows = await pool.query(
-      `SELECT baseline_milestone_id, additional_milestone_id, note, requested_at
-       FROM milestone_progress_requests WHERE project_id = $1 AND status = 'open'`, [projectId]);
-    const requestsByMilestone = new Map(requestRows.rows.map((request) => [
-      request.baseline_milestone_id
+      `SELECT id, baseline_milestone_id, additional_milestone_id, note, requested_at,
+              status, decision, decided_at, decision_note
+       FROM milestone_progress_requests WHERE project_id = $1 ORDER BY requested_at DESC`, [projectId]);
+    const requestsByMilestone = new Map();
+    for (const request of requestRows.rows) {
+      const key = request.baseline_milestone_id
         ? `baseline:${request.baseline_milestone_id}`
-        : `additional:${request.additional_milestone_id}`,
-      request,
-    ]));
+        : `additional:${request.additional_milestone_id}`;
+      if (!requestsByMilestone.has(key)) requestsByMilestone.set(key, request);
+    }
+    const permissionRows = await pool.query(
+      `SELECT baseline_milestone_id, additional_milestone_id
+       FROM milestone_progress_permissions
+       WHERE project_id = $1 AND revoked_at IS NULL`, [projectId]);
+    const permittedMilestones = new Set(permissionRows.rows.map((permission) =>
+      permission.baseline_milestone_id
+        ? `baseline:${permission.baseline_milestone_id}`
+        : `additional:${permission.additional_milestone_id}`));
     const hasConsultant = await projectHasSideMember(projectId, 'Consultant');
     const mapMs = (ms, isExt) => {
       const kind = isExt ? 'additional' : 'baseline';
@@ -8380,6 +8402,7 @@ app.get('/api/get-schedule', authenticateToken, async (req, res) => {
         progress_source:ms.progress_source||'manual',
         activityEntries:derivedByMilestone.get(key)||[],
         consultantProgressRequest:requestsByMilestone.get(key)||null,
+        contractorProgressAllowed:permittedMilestones.has(key),
         hasConsultant,fileName:ms.attachments?.[0]?.fileName||null,
         attachmentUrl:ms.attachments?.[0]?.url||null,isExtension:isExt,
         extensionId:ms.schedule_extension_id||null,
@@ -8535,9 +8558,9 @@ app.post('/api/report-progress', authenticateToken, upload.single('attachment'),
     const msRes = await client.query('SELECT * FROM milestones WHERE id=$1 AND project_id=$2 FOR UPDATE', [milestoneId, projectId]);
     if (!msRes.rows.length) return res.status(404).json({ error: 'Milestone not found' });
     const ms = msRes.rows[0];
-    if (await contractorMustUseConsultantProgress(projectId, req.user.role)) {
+    if (await contractorMustUseConsultantProgress(projectId, req.user.role, 'baseline', milestoneId, client)) {
       await client.query('ROLLBACK');
-      return res.status(403).json({ error: 'Contractor progress is recorded through activities on this project. Ask the consultant to record milestone progress.' });
+      return res.status(403).json({ error: 'Consultant permission is required to enter progress on this milestone.' });
     }
     const typedBlocked = await typedProgressBlockedReason(client, 'baseline', milestoneId);
     if (typedBlocked) { await client.query('ROLLBACK'); return res.status(409).json({ error: typedBlocked }); }
@@ -8569,9 +8592,9 @@ app.post('/api/report-additional-progress', authenticateToken, upload.single('at
     const msRes=await client.query('SELECT * FROM additional_milestones WHERE id=$1 AND project_id=$2 FOR UPDATE',[milestoneId,projectId]);
     if (!msRes.rows.length) return res.status(404).json({ error: 'Additional milestone not found' });
     const ms=msRes.rows[0];
-    if (await contractorMustUseConsultantProgress(projectId, req.user.role)) {
+    if (await contractorMustUseConsultantProgress(projectId, req.user.role, 'additional', milestoneId, client)) {
       await client.query('ROLLBACK');
-      return res.status(403).json({ error: 'Contractor progress is recorded through activities on this project. Ask the consultant to record milestone progress.' });
+      return res.status(403).json({ error: 'Consultant permission is required to enter progress on this milestone.' });
     }
     const typedBlocked = await typedProgressBlockedReason(client, 'additional', milestoneId);
     if (typedBlocked) { await client.query('ROLLBACK'); return res.status(409).json({ error: typedBlocked }); }
@@ -8606,6 +8629,11 @@ app.patch('/api/schedule-progress/:entryId', authenticateToken, upload.none(), r
     const table = base.rows.length ? 'milestone_progress_entries' : 'additional_milestone_progress_entries';
     const foreignKey = base.rows.length ? 'milestone_id' : 'additional_milestone_id';
     const milestoneId = row[foreignKey];
+    const milestoneKind = base.rows.length ? 'baseline' : 'additional';
+    if (await contractorMustUseConsultantProgress(projectId, req.user.role, milestoneKind, milestoneId, client)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Consultant permission is required to edit progress on this milestone.' });
+    }
     const milestoneTable = base.rows.length ? 'milestones' : 'additional_milestones';
     const milestone = await client.query(`SELECT quantity FROM ${milestoneTable} WHERE id=$1 AND project_id=$2`, [milestoneId, projectId]);
     const planned = Number(milestone.rows[0]?.quantity) || 0;
@@ -8624,8 +8652,6 @@ app.delete('/api/schedule-progress/:entryId', authenticateToken, async (req, res
   if (!canEditSchedule(req.user.role)) return res.status(403).json({ error: 'Schedule edit permission is required' });
   const projectId = normalizeProjectId(req.body.projectId);
   if (!projectId) return res.status(400).json({ error: 'Valid projectId is required' });
-  if (await contractorMustUseConsultantProgress(projectId, req.user.role))
-    return res.status(403).json({ error: 'Contractors cannot edit manually entered milestone progress on a project with a consultant.' });
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -8636,6 +8662,11 @@ app.delete('/api/schedule-progress/:entryId', authenticateToken, async (req, res
     const table = base.rows.length ? 'milestone_progress_entries' : 'additional_milestone_progress_entries';
     const foreignKey = base.rows.length ? 'milestone_id' : 'additional_milestone_id';
     const milestoneId = row[foreignKey];
+    const milestoneKind = base.rows.length ? 'baseline' : 'additional';
+    if (await contractorMustUseConsultantProgress(projectId, req.user.role, milestoneKind, milestoneId, client)) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ error: 'Consultant permission is required to delete progress on this milestone.' });
+    }
     await client.query(`DELETE FROM ${table} WHERE id=$1`, [req.params.entryId]);
     const summary = await recalculateScheduleProgress(client, table, foreignKey, milestoneId);
     await client.query('COMMIT');

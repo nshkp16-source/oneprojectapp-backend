@@ -141,7 +141,7 @@ test('typed entry is refused on a derived milestone and allowed on a typed one',
   await assertTypedProgressAllowed(pool, 'baseline', 2);
 });
 
-test('contractor leaders can ask the consultant to record typed milestone progress once', async () => {
+test('consultant can grant, revise, or reject contractor milestone progress permission', async () => {
   const requested = await call('POST', '/api/milestones/baseline/2/progress-request', leader, { note: "Please enter today's measurement." });
   assert.equal(requested.status, 201, JSON.stringify(requested.body));
   assert.equal(requested.body.request.status, 'open');
@@ -149,6 +149,27 @@ test('contractor leaders can ask the consultant to record typed milestone progre
   assert.equal(notes.at(-1).entityType, 'milestone_progress_request');
   assert.equal((await call('POST', '/api/milestones/baseline/2/progress-request', leader, {})).status, 409);
   assert.equal((await call('POST', '/api/milestones/baseline/1/progress-request', leader, {})).status, 409);
+
+  const decisionUrl = `/api/milestone-progress-requests/${requested.body.request.id}/decision`;
+  assert.equal((await call('PUT', decisionUrl, leader, { decision: 'grant_milestone' })).status, 403);
+  const single = await call('PUT', decisionUrl, cons, { decision: 'grant_milestone', note: 'Allow this one.' });
+  assert.equal(single.status, 200, JSON.stringify(single.body));
+  assert.equal(single.body.permissionsGranted, 1);
+  assert.equal((await q(`SELECT COUNT(*)::int AS count FROM milestone_progress_permissions
+    WHERE request_id=$1 AND baseline_milestone_id=2 AND revoked_at IS NULL`, [requested.body.request.id]))[0].count, 1);
+
+  const project = await call('PUT', decisionUrl, cons, { decision: 'grant_project' });
+  assert.equal(project.status, 200, JSON.stringify(project.body));
+  assert.equal(project.body.permissionsGranted, 1); // The linked activity milestone is excluded.
+  const rejected = await call('PUT', decisionUrl, cons, { decision: 'rejected' });
+  assert.equal(rejected.status, 200, JSON.stringify(rejected.body));
+  assert.equal((await q(`SELECT COUNT(*)::int AS count FROM milestone_progress_permissions
+    WHERE request_id=$1 AND revoked_at IS NULL`, [requested.body.request.id]))[0].count, 0);
+  const decisions = await q(`SELECT previous_decision, decision FROM milestone_progress_request_decisions
+    WHERE request_id=$1 ORDER BY id`, [requested.body.request.id]);
+  assert.deepEqual(decisions.map((row) => [row.previous_decision, row.decision]), [
+    [null, 'grant_milestone'], ['grant_milestone', 'grant_project'], ['grant_project', 'rejected'],
+  ]);
 });
 
 test('project milestone list for the activity form: both kinds, typed and completed flags, members only', async () => {

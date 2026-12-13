@@ -27,6 +27,17 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
   assert.match(dashboard, /<div><small>Activity coverage<\/small>/);
 });
 
+test('milestone permission requests expose consultant decisions and gated contractor entry', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /data-p3-progress-decision="grant_milestone"/);
+  assert.match(dashboard, /data-p3-progress-decision="grant_project"/);
+  assert.match(dashboard, /data-p3-progress-decision="rejected"/);
+  assert.match(dashboard, /api\/milestone-progress-requests\/\$\{encodeURIComponent\(ms\.consultantProgressRequest\.id\)\}\/decision/);
+  assert.match(dashboard, /!ms\.contractorProgressAllowed/);
+  assert.match(dashboard, /window\._openScheduleMilestoneByKind/);
+  assert.match(dashboard, /'milestone_progress_request'/);
+});
+
 test('activity progress and milestone metadata are not duplicated', () => {
   const dashboard = scripts.join('\n');
   assert.match(dashboard, /csec\('milestone', 'Milestone'/);

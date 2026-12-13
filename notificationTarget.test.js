@@ -136,9 +136,36 @@ test('consultant milestone progress requests open the requested baseline milesto
 });
 
 test('contractors cannot open consultant-only milestone progress request notifications', async () => {
-  const pool = mockPool([]);
+  const pool = mockPool([{
+    sql: 'FROM milestone_progress_requests',
+    rows: [{
+      baseline_milestone_id: 21, additional_milestone_id: null,
+      requested_by_role: 'ContractorPM', status: 'open', decision: null,
+    }],
+  }]);
   assert.equal(await resolveNotificationTarget({
     pool, projectId: 2, entityType: 'milestone_progress_request', entityId: 44,
     userId: 5, role: 'ContractorPM', viewerSide: 'Contractor',
   }), null);
+});
+
+test('contractors can open a decided progress-permission notification', async () => {
+  const pool = mockPool([
+    {
+      sql: 'FROM milestone_progress_requests',
+      rows: [{
+        baseline_milestone_id: 21, additional_milestone_id: null,
+        requested_by_role: 'ContractorPM', status: 'fulfilled', decision: 'grant_project',
+      }],
+    },
+    { sql: 'FROM milestones', rows: [{ title: 'Roof slab' }] },
+  ]);
+  assert.deepEqual(await resolveNotificationTarget({
+    pool, projectId: 2, entityType: 'milestone_progress_request', entityId: 44,
+    userId: 5, role: 'ContractorPM', viewerSide: 'Contractor',
+  }), {
+    tab: 'planning-execution',
+    type: 'milestone',
+    milestone: { kind: 'baseline', id: 21, title: 'Roof slab' },
+  });
 });

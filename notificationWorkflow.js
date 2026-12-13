@@ -84,18 +84,28 @@ async function resolveNotificationTarget({ pool, projectId, entityType, entityId
 
   if (entityType === 'milestone_breakdown_request' || entityType === 'milestone_override'
     || entityType === 'milestone_progress_request') {
-    if (entityType === 'milestone_progress_request' && viewerSide !== 'Consultant') return null;
     const table = entityType === 'milestone_override'
       ? 'milestone_progress_overrides'
       : entityType === 'milestone_progress_request'
         ? 'milestone_progress_requests'
         : 'milestone_breakdown_requests';
+    const requestColumns = entityType === 'milestone_progress_request'
+      ? ', requested_by_role, status, decision'
+      : '';
     const row = (await pool.query(
-      `SELECT baseline_milestone_id, additional_milestone_id
+      `SELECT baseline_milestone_id, additional_milestone_id${requestColumns}
        FROM ${table} WHERE id = $1 AND project_id = $2`,
       [entityId, projectId],
     )).rows[0];
     if (!row) return null;
+    if (entityType === 'milestone_progress_request') {
+      const consultantCanOpen = viewerSide === 'Consultant';
+      const contractorCanOpenDecision = viewerSide === 'Contractor'
+        && row.status !== 'open'
+        && row.decision
+        && String(row.requested_by_role || '').startsWith('Contractor');
+      if (!consultantCanOpen && !contractorCanOpenDecision) return null;
+    }
     const kind = row.baseline_milestone_id ? 'baseline' : 'additional';
     const milestoneId = row.baseline_milestone_id || row.additional_milestone_id;
     const milestoneTable = kind === 'baseline' ? 'milestones' : 'additional_milestones';
