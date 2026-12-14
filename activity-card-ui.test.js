@@ -41,6 +41,17 @@ test('milestone permission requests expose consultant decisions and gated contra
   assert.match(dashboard, /'milestone_progress_request'/);
 });
 
+test('all-milestones back bar is hidden by default and only shown in compact milestone view', () => {
+  assert.match(html, /#p3root \.p3-msbar\{display:none;\}/);
+  assert.match(html, /#p3root\.ms-open \.p3-msbar\s*\{\s*display:\s*flex;/);
+});
+
+test('schedule resets compact milestone focus when crossing the responsive breakpoint', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /matchMedia\("\(max-width: 960px\)"\)/);
+  assert.match(dashboard, /resetScheduleView\s*=\s*\(\)\s*=>\s*document\.getElementById\('p3root'\)\?\.classList\.remove\('ms-open'\)/);
+});
+
 test('activity progress and milestone metadata are not duplicated', () => {
   const dashboard = scripts.join('\n');
   assert.match(dashboard, /csec\('milestone', 'Milestone'/);

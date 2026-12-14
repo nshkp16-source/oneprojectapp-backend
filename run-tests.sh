@@ -43,7 +43,7 @@ load() {
 FAILED=0
 node --test \
   "$HERE/progressRules.test.js" "$HERE/workflow-dashboard.test.js" \
-  "$HERE/activity-card-ui.test.js" \
+  "$HERE/activity-card-ui.test.js" "$HERE/language-switcher.test.js" \
   "$HERE/cloudinaryUploadTracker.test.js" \
   "$HERE/project-resolution.test.js" "$HERE/activity-form-v2.test.js" \
   "$HERE/wc-reports-v2.test.js" "$HERE/wc-views.test.js" "$HERE/supportingAttachmentTypes.test.js" \
