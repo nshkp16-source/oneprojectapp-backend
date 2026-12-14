@@ -8371,7 +8371,7 @@ app.get('/api/get-schedule', authenticateToken, async (req, res) => {
     }
     const requestRows = await pool.query(
       `SELECT id, baseline_milestone_id, additional_milestone_id, note, requested_at,
-              status, decision, decided_at, decision_note
+              requested_by_role, status, decision, decided_at, decided_by_role, decision_note
        FROM milestone_progress_requests WHERE project_id = $1 ORDER BY requested_at DESC`, [projectId]);
     const requestsByMilestone = new Map();
     for (const request of requestRows.rows) {
@@ -8381,13 +8381,22 @@ app.get('/api/get-schedule', authenticateToken, async (req, res) => {
       if (!requestsByMilestone.has(key)) requestsByMilestone.set(key, request);
     }
     const permissionRows = await pool.query(
-      `SELECT baseline_milestone_id, additional_milestone_id
-       FROM milestone_progress_permissions
-       WHERE project_id = $1 AND revoked_at IS NULL`, [projectId]);
-    const permittedMilestones = new Set(permissionRows.rows.map((permission) =>
-      permission.baseline_milestone_id
+      `SELECT p.id, p.baseline_milestone_id, p.additional_milestone_id,
+              p.granted_at, p.revoked_at, r.id AS request_id, r.decision,
+              r.note AS request_note, r.decision_note, r.decided_at, r.decided_by_role
+       FROM milestone_progress_permissions p
+       JOIN milestone_progress_requests r ON r.id = p.request_id
+       WHERE p.project_id = $1
+       ORDER BY p.granted_at DESC, p.id DESC`, [projectId]);
+    const permissionsByMilestone = new Map();
+    const permittedMilestones = new Set();
+    for (const permission of permissionRows.rows) {
+      const key = permission.baseline_milestone_id
         ? `baseline:${permission.baseline_milestone_id}`
-        : `additional:${permission.additional_milestone_id}`));
+        : `additional:${permission.additional_milestone_id}`;
+      if (!permissionsByMilestone.has(key)) permissionsByMilestone.set(key, permission);
+      if (!permission.revoked_at) permittedMilestones.add(key);
+    }
     const hasConsultant = await projectHasSideMember(projectId, 'Consultant');
     const mapMs = (ms, isExt) => {
       const kind = isExt ? 'additional' : 'baseline';
@@ -8402,7 +8411,10 @@ app.get('/api/get-schedule', authenticateToken, async (req, res) => {
         progress_source:ms.progress_source||'manual',
         activityEntries:derivedByMilestone.get(key)||[],
         consultantProgressRequest:requestsByMilestone.get(key)||null,
-        contractorProgressAllowed:permittedMilestones.has(key),
+        contractorProgressPermission:permissionsByMilestone.get(key)||null,
+        contractorProgressAllowed:permittedMilestones.has(key)
+          && ms.activity_status !== 'completed'
+          && (ms.progress_source || 'manual') === 'manual',
         hasConsultant,fileName:ms.attachments?.[0]?.fileName||null,
         attachmentUrl:ms.attachments?.[0]?.url||null,isExtension:isExt,
         extensionId:ms.schedule_extension_id||null,

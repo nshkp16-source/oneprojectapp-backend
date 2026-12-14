@@ -34,6 +34,9 @@ test('milestone permission requests expose consultant decisions and gated contra
   assert.match(dashboard, /data-p3-progress-decision="rejected"/);
   assert.match(dashboard, /api\/milestone-progress-requests\/\$\{encodeURIComponent\(ms\.consultantProgressRequest\.id\)\}\/decision/);
   assert.match(dashboard, /!ms\.contractorProgressAllowed/);
+  assert.match(dashboard, /showPermissionStatus/);
+  assert.match(dashboard, /permissionStatusBanner/);
+  assert.match(dashboard, /contractorProgressPermission/);
   assert.match(dashboard, /window\._openScheduleMilestoneByKind/);
   assert.match(dashboard, /'milestone_progress_request'/);
 });
