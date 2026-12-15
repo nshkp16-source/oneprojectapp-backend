@@ -16,6 +16,10 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   const styleStart = html.indexOf('<style>');
   const styleEnd = html.indexOf('</style>', styleStart);
   assert.doesNotMatch(html.slice(styleStart, styleEnd), /\bconst resources\s*=/);
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /card\.report = null/);
+  assert.match(dashboard, /data-pe-preview-report/);
+  assert.match(dashboard, /ensureActivityReport/);
 });
 
 test('activity-driven milestone UI removes duplicate progress figures', () => {
@@ -159,6 +163,10 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(linked, /data-pe-tab="overview"/);
   assert.doesNotMatch(linked, /data-pe-tab="tasks"/);   // a consultant does not get the contractor's internal task breakdown
   assert.match(linked, /data-pe-tab="work"/);   // Tasks and Progress now live together in the Work tab
+  assert.match(linked, /Milestone contribution/);
+  assert.match(linked, /data-pe-preview-report/);
+  assert.match(linked, /data-pe-download-report/);
+  assert.doesNotMatch(linked, /More figures/);
   assert.match(linked, /data-pe-files-fold/); // Files remain available in a folded overview panel
   assert.match(linked, /class="detail-tab"/);
   assert.doesNotMatch(linked, /rc-btn--approve/);
@@ -221,7 +229,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   vm.runInContext(source, wrapperContext);
   assert.doesNotThrow(() => vm.runInContext(`_peActivityCardHtml(__card)`, wrapperContext));
   const withAttachments = render({
-    ...linkedCard, can_edit_activity: true,
+    ...linkedCard, viewer_side: 'Contractor', can_edit_activity: true,
     attachments: [{ id: 5, file_name: 'foundation.dwg', file_url: 'https://files.test/foundation.dwg' }],
   }, 'ContractorPM');
   assert.match(withAttachments, /foundation\.dwg/);
@@ -246,7 +254,8 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
     tasks: [{ title: 'Private task' }],
     progress_reports: [{ work_done: 'Private report' }],
   }, 'ClientPM');
-  assert.match(client, /Certified progress/);
+  assert.match(client, /<div class="pe-label">Certified<\/div>/);
+  assert.match(client, /No certificate update yet/);
   assert.doesNotMatch(client, /Claimed 65%|Private task|Private report|data-pe-tab="tasks"/);
 });
 
