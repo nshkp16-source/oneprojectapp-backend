@@ -20,6 +20,7 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /card\.report = null/);
   assert.match(dashboard, /data-pe-preview-report/);
   assert.match(dashboard, /ensureActivityReport/);
+  assert.doesNotMatch(dashboard, /\['preview', 'Preview'/);
 });
 
 test('activity-driven milestone UI removes duplicate progress figures', () => {
@@ -166,6 +167,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(linked, /Milestone contribution/);
   assert.match(linked, /data-pe-preview-report/);
   assert.match(linked, /data-pe-download-report/);
+  assert.doesNotMatch(linked, /data-pe-tab="preview"/);
   assert.doesNotMatch(linked, /More figures/);
   assert.match(linked, /data-pe-files-fold/); // Files remain available in a folded overview panel
   assert.match(linked, /class="detail-tab"/);
