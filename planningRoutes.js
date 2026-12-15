@@ -312,6 +312,12 @@ async function isMember(deps, projectId, userId, role) {
   return r.rows.length > 0;
 }
 
+// User ids come from separate per-role tables, so the same number can belong to different people.
+// A creator is only the same person when both the id and the role match.
+function isActivityCreator(activity, userId, role) {
+  return String(activity.creator_id) === String(userId) && activity.creator_role === role;
+}
+
 function fail(res, err, label) {
   if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, ...err.extra });
   console.error(label, err);
@@ -354,11 +360,11 @@ function registerActivityRoutes(app, deps) {
       if (!isWCLeader(role)) throw new HttpError(403, 'Only leaders and PMs can add activity attachments.');
       if (!req.files?.length) throw new HttpError(400, 'Choose at least one attachment.');
       const activity = (await pool.query(
-        `SELECT id, side, creator_id, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
+        `SELECT id, side, creator_id, creator_role, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
         [activityId, projectId])).rows[0];
       if (!activity) throw new HttpError(404, 'Activity not found.');
       if (activity.side !== wcSide(role)) throw new HttpError(403, 'You cannot edit an activity from the other side.');
-      if (String(activity.creator_id) !== String(userId)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
+      if (!isActivityCreator(activity, userId, role)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       const attachments = await saveAttachments(pool, req.files, {
@@ -381,10 +387,10 @@ function registerActivityRoutes(app, deps) {
       if (!projectId || !activityId || !attachmentId) throw new HttpError(400, 'projectId, activityId and attachmentId are required.');
       if (!isWCLeader(role)) throw new HttpError(403, 'Only leaders and PMs can remove activity attachments.');
       const activity = (await pool.query(
-        `SELECT id, side, creator_id, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
+        `SELECT id, side, creator_id, creator_role, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
         [activityId, projectId])).rows[0];
       if (!activity) throw new HttpError(404, 'Activity not found.');
-      if (activity.side !== wcSide(role) || String(activity.creator_id) !== String(userId))
+      if (activity.side !== wcSide(role) || !isActivityCreator(activity, userId, role))
         throw new HttpError(403, 'Only the creating leader on this activity’s side can remove attachments.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
@@ -589,7 +595,7 @@ function registerActivityRoutes(app, deps) {
         })),
         progress_reports: progressReports,
         can_add_task: isWCLeader(role) && activity.side === viewerSide && activity.status !== 'closed',
-        can_edit_activity: isWCLeader(role) && String(activity.creator_id) === String(userId) && activity.status !== 'closed',
+        can_edit_activity: isWCLeader(role) && activity.side === viewerSide && isActivityCreator(activity, userId, role) && activity.status !== 'closed',
         can_delete_activity: isWCLeader(role) && activity.side === viewerSide,
         viewer_side: viewerSide,
       });
@@ -675,7 +681,7 @@ function registerActivityRoutes(app, deps) {
         `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
         [activityId, projectId])).rows[0];
       if (!activity) throw new HttpError(404, 'Activity not found.');
-      if (String(activity.creator_id) !== String(userId)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
+      if (!isActivityCreator(activity, userId, role)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
       if (wcSide(role) !== activity.side) throw new HttpError(403, 'You cannot edit an activity from the other side.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');

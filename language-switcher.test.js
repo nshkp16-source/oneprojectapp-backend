@@ -22,6 +22,16 @@ test('Help & Support form and stamped-document card have French translations', (
     'e.g. Contractor Project Manager',
     'Describe what happened and what you expected to happen.',
     'Checking a stamped document',
+    'Log In',
+    'Contact Support',
+    'Arret',
+    'Leave this field empty',
+    'Your message is sent securely to the OneProjectApp support team.',
+    'Work Center',
+    'Planning & Execution',
+    'Document & Approval',
+    'Control & Reports',
+    'Communication & Meetings (Workspace)',
   ];
 
   for (const key of keys) {
@@ -29,4 +39,5 @@ test('Help & Support form and stamped-document card have French translations', (
   }
   assert.match(supportHtml, /data-i18n="⚡ Quick Actions"/);
   assert.match(supportHtml, /data-translate-placeholder="Describe what happened and what you expected to happen\."/);
+  assert.match(supportHtml, /<option data-i18n="Creating a project account">/);
 });
