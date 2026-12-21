@@ -249,7 +249,9 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       status: activity.status, side: activity.side, activity_type: activity.activity_type,
       start_date: dateOnly(activity.start_date), end_date: dateOnly(activity.end_date),
       planned_quantity: plannedQty, unit: activity.unit || '', milestone,
-      milestone_weight_pct: toNum(activity.milestone_weight_pct), drives_milestone: !!activity.drives_milestone,
+      milestone_weight_pct: toNum(activity.milestone_weight_pct),
+      drives_milestone: activity.side === 'Contractor'
+        && Boolean(activity.baseline_milestone_id || activity.additional_milestone_id),
     },
     progress: {
       claimed_pct: claimedPct, certified_pct: certifiedPct, planned_today_pct: plannedToday,

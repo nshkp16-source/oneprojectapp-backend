@@ -167,16 +167,43 @@ test('submit builds the request, asks to confirm replacing typed progress, and r
   assert.equal(first.get('baseline_milestone_id'), '1');
   assert.equal(first.get('milestone_name'), null);
   assert.equal(first.get('done_when'), 'Levels confirmed');
+  assert.equal(first.get('report_mode'), 'system');
   assert.equal(first.get('confirm_replace_manual'), null);
   assert.deepEqual(JSON.parse(first.get('tasks')), [
-    { title: 'Block A', description: '', start_date: '2026-03-01', end_date: '2026-04-30', priority: 'normal', assigned_members: [{ id: 101 }], weight_pct: 50 },
-    { title: 'Block B', description: '', start_date: '2026-03-01', end_date: '2026-04-30', priority: 'normal', assigned_members: [{ id: 102 }], weight_pct: 50 }]);
+    { title: 'Block A', description: '', start_date: '2026-03-01', end_date: '2026-04-30', priority: 'normal', report_mode: 'inherit', assigned_members: [{ id: 101 }], weight_pct: 50 },
+    { title: 'Block B', description: '', start_date: '2026-03-01', end_date: '2026-04-30', priority: 'normal', report_mode: 'inherit', assigned_members: [{ id: 102 }], weight_pct: 50 }]);
   assert.match(s.log.confirms[0], /typed progress: 30%.*120 of 400 m3.*0%/s);
   assert.equal(second.get('confirm_replace_manual'), 'true');
   assert.match(s.log.alerts.at(-1), /Activity created with 2 tasks/);
   assert.equal(s.log.closed, 1); assert.equal(s.log.reloaded, 1);
   assert.equal(vm.runInContext("recordsCache['planning-execution']", s.ctx), undefined);
   assert.equal(vm.runInContext("recordsCache['work-center']", s.ctx), undefined);
+});
+
+test('activity and task PDF report templates are included in create payload with inheritance overrides', async () => {
+  const s = setup(); await s.open(); s.fill();
+  s.d.querySelector('[data-task-title="0"]').value = 'Pour foundation';
+  s.d.querySelector('[data-task-title="0"]').dispatchEvent(new s.w.Event('input', { bubbles: true }));
+  s.check(s.d.querySelector('[data-task="0"][data-member="101"]'));
+  const activityFile = new s.w.File(['%PDF-1.7'], 'activity-template.pdf', { type: 'application/pdf' });
+  Object.defineProperty(s.$('pe2-report-template'), 'files', { value: [activityFile], configurable: true });
+  s.$('pe2-report-template').dispatchEvent(new s.w.Event('change', { bubbles: true }));
+  s.set('pe2-report-mode', 'pdf', 'change');
+  const taskMode = s.d.querySelector('[data-task-report-mode="0"]');
+  taskMode.value = 'pdf';
+  taskMode.dispatchEvent(new s.w.Event('change', { bubbles: true }));
+  const taskFile = new s.w.File(['%PDF-1.7'], 'task-template.pdf', { type: 'application/pdf' });
+  const taskFileInput = s.d.querySelector('[data-task-report-template="0"]');
+  Object.defineProperty(taskFileInput, 'files', { value: [taskFile], configurable: true });
+  taskFileInput.dispatchEvent(new s.w.Event('change', { bubbles: true }));
+  assert.equal(vm.runInContext('_pe2Problem()', s.ctx), null);
+  const body = vm.runInContext('_pe2Payload(false)', s.ctx);
+  assert.equal(body.get('report_mode'), 'pdf');
+  assert.equal(body.get('report_template').name, 'activity-template.pdf');
+  assert.equal(body.getAll('task_report_templates')[0].name, 'task-template.pdf');
+  const tasks = JSON.parse(body.get('tasks'));
+  assert.equal(tasks[0].report_mode, 'pdf');
+  assert.equal(tasks[0].report_template_index, 0);
 });
 
 test('declining the confirmation sends nothing more; a server error is shown and the button comes back', async () => {

@@ -332,6 +332,7 @@ function registerReportRoutes(app, deps) {
       if (role !== 'TeamMember') throw new HttpError(403, 'Only assigned team members can submit progress reports.');
 
       const b = req.body || {};
+      const attachment = req.files?.attachment?.[0] || null;
       const projectId = parseInt(b.projectId, 10);
       const taskId = parseInt(b.taskId, 10);
       if (!projectId) throw new HttpError(400, 'projectId is required.');
@@ -341,12 +342,25 @@ function registerReportRoutes(app, deps) {
 
       const task = (await pool.query(
         `SELECT w.*, COALESCE(w.activity_type, pe.activity_type) AS activity_type,
-                pe.status AS activity_status, pe.title AS activity_title
+                pe.status AS activity_status, pe.title AS activity_title,
+                CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                     ELSE w.report_mode END AS effective_report_mode,
+                CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_name
+                     ELSE w.report_template_name END AS effective_report_template_name,
+                CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_url
+                     ELSE w.report_template_url END AS effective_report_template_url
          FROM workspace_work_center w LEFT JOIN planning_execution pe ON pe.id = w.activity_id
          WHERE w.id = $1 AND w.project_id = $2`, [taskId, projectId])).rows[0];
       if (!task) throw new HttpError(404, 'Task not found.');
       const assigned = Array.isArray(task.assigned_members) ? task.assigned_members : [];
       if (!assigned.some((m) => String(m.id) === String(userId))) throw new HttpError(403, 'You are not assigned to this task.');
+      if (task.effective_report_mode === 'pdf') {
+        if (!attachment) throw new HttpError(400, 'Attach the completed PDF report before submitting.');
+        if (!/\.pdf$/i.test(attachment.originalname || '') || attachment.buffer?.subarray(0, 5).toString() !== '%PDF-')
+          throw new HttpError(400, 'The completed report must be a valid PDF file.');
+        if (attachment.size > 10 * 1024 * 1024)
+          throw new HttpError(400, 'The completed PDF report must be 10 MB or smaller.');
+      }
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       const sideAssignment = await pool.query(
         `SELECT 1 FROM team_member_assignments
@@ -520,7 +534,6 @@ function registerReportRoutes(app, deps) {
         throw new HttpError(409, 'This report was already submitted.');
       }
 
-      const attachment = req.files?.attachment?.[0];
       if (attachment) {
         const up = await uploads.upload(attachment.buffer, attachment.originalname, 'work_center/progress', attachment.mimetype);
         file = { name: attachment.originalname, id: up.public_id, url: up.secure_url };
@@ -626,6 +639,8 @@ function registerReportRoutes(app, deps) {
                to_char(w.end_date, 'YYYY-MM-DD') AS task_end_date,
                to_char(p.report_date, 'YYYY-MM-DD') AS report_day, w.assigned_members,
                COALESCE(w.activity_type, pe.activity_type) AS activity_type,
+               CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                    ELSE w.report_mode END AS effective_report_mode,
                COALESCE(w.standalone_unit, pe.unit) AS activity_unit,
                pe.status AS activity_status
         FROM workspace_work_center_progress p
@@ -654,6 +669,15 @@ function registerReportRoutes(app, deps) {
       if (!isDate(b.reportDate)) throw new HttpError(400, 'reportDate must be a valid date (YYYY-MM-DD).');
       const workDone = String(b.workDone || '').trim();
       if (!workDone) throw new HttpError(400, 'workDone is required.');
+      const completedPdf = req.files?.attachment?.[0] || null;
+      if (row.effective_report_mode === 'pdf') {
+        if (completedPdf && (!/\.pdf$/i.test(completedPdf.originalname || '')
+          || completedPdf.buffer?.subarray(0, 5).toString() !== '%PDF-'
+          || completedPdf.size > 10 * 1024 * 1024))
+          throw new HttpError(400, 'The completed report must be a valid PDF of 10 MB or smaller.');
+        if (!completedPdf && (!row.attachment_name || String(b.removeAttachment) === 'true'))
+          throw new HttpError(400, 'Attach the completed PDF report before resubmitting.');
+      }
 
       const today = (await client.query(`SELECT to_char(CURRENT_DATE + 1, 'YYYY-MM-DD') AS d`)).rows[0].d;
       if (b.reportDate > today) throw new HttpError(400, 'The report date cannot be in the future.');
@@ -1464,7 +1488,15 @@ const taskCards = (function () {
     };
     async function loadTask(taskId, projectId) {
       return (await pool.query(
-        `SELECT * FROM workspace_work_center WHERE id = $1 AND project_id = $2`,
+        `SELECT w.*,
+                CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                     ELSE w.report_mode END AS effective_report_mode,
+                CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_name
+                     ELSE w.report_template_name END AS effective_report_template_name,
+                CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_url
+                     ELSE w.report_template_url END AS effective_report_template_url
+         FROM workspace_work_center w LEFT JOIN planning_execution pe ON pe.id = w.activity_id
+         WHERE w.id = $1 AND w.project_id = $2`,
         [taskId, projectId])).rows[0] || null;
     }
     async function authorize(task, projectId, userId, role, leadersOnly = false) {

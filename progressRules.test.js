@@ -176,3 +176,13 @@ test('respond-by date adds the project response days', () => {
   assert.equal(R.respondByDate('2026-12-28', 7), '2027-01-04');
   assert.equal(R.respondByDate('bad'), null);
 });
+
+test('an activity counts toward a milestone only when it is contractor work linked to a milestone', () => {
+  assert.equal(R.drivesMilestone({ side: 'Contractor', baseline_milestone_id: 4 }), true);
+  assert.equal(R.drivesMilestone({ side: 'Contractor', additional_milestone_id: 2 }), true);
+  assert.equal(R.drivesMilestone({ side: 'Contractor' }), false);
+  assert.equal(R.drivesMilestone({ side: 'Contractor', drives_milestone: true }), false);
+  assert.equal(R.drivesMilestone({ side: 'Consultant', baseline_milestone_id: 4 }), false);
+  assert.equal(R.drivesMilestone({ side: 'Client' }), false);
+  assert.equal(R.drivesMilestone(null), false);
+});

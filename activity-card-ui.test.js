@@ -76,6 +76,19 @@ test('activity forms use only structured planned resources', () => {
   assert.doesNotMatch(html, /Structured planned resources|Structured resources/);
 });
 
+test('custom PDF reporting keeps required progress fields and completed-file submission', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /report_mode/);
+  assert.match(dashboard, /task_report_templates/);
+  assert.match(dashboard, /effective_report_mode === 'pdf'/);
+  assert.match(dashboard, /Completed PDF report \*/);
+  assert.match(dashboard, /form\.append\('reportDate', reportDate\)/);
+  assert.match(dashboard, /form\.append\('workDone', workDone\)/);
+  assert.match(dashboard, /form\.append\('attachment', completedPdf/);
+  assert.match(dashboard, /form\.append\('quantityDone'/);
+  assert.match(dashboard, /form\.append\('stageId'/);
+});
+
 test('activity and task edits open their familiar forms and save through update routes', () => {
   const dashboard = scripts.join('\n');
   assert.match(dashboard, /async function _peOpenAddForm\(activityId = null\)/);
@@ -164,7 +177,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(linked, /data-pe-tab="overview"/);
   assert.doesNotMatch(linked, /data-pe-tab="tasks"/);   // a consultant does not get the contractor's internal task breakdown
   assert.match(linked, /data-pe-tab="work"/);   // Tasks and Progress now live together in the Work tab
-  assert.match(linked, /Milestone contribution/);
+  assert.match(linked, /Counts toward/);
   assert.match(linked, /data-pe-preview-report/);
   assert.match(linked, /data-pe-download-report/);
   assert.doesNotMatch(linked, /data-pe-tab="preview"/);
@@ -240,11 +253,33 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
 
   const standalone = render({
     viewer_side: 'Contractor',
+    can_edit_activity: true,
     activity: { id: 2, title: 'Standalone work', side: 'Contractor', drives_milestone: false, activity_type: 'percentage' },
     tasks: [],
     progress_reports: [],
   }, 'ContractorPM');
   assert.doesNotMatch(standalone, /data-pe-tab="certification"/);
+  assert.match(standalone, /Not linked to a milestone/);
+  assert.match(standalone, /Link to a milestone/);
+  const customReport = render({
+    ...linkedCard,
+    viewer_side: 'Contractor',
+    can_edit_activity: true,
+    custom_reports: [{
+      id: 12,
+      report_date: '2026-12-15',
+      progress_pct: 72,
+      quantity_done: 120,
+      summary: 'Foundation works completed.',
+      issues: 'Waiting for final inspection.',
+      file_name: 'foundation-report.pdf',
+      file_url: 'https://files.test/foundation-report.pdf',
+    }],
+  }, 'ContractorPM');
+  assert.match(customReport, /Custom reports/);
+  assert.match(customReport, /Add custom report/);
+  assert.match(customReport, /data-pe-custom-preview="12"/);
+  assert.match(customReport, /Report PDF/);
 
   const client = render({
     viewer_side: 'Client',

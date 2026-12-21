@@ -3322,7 +3322,11 @@ app.post('/login', async (req, res) => {
   const { email, company_email, password, role } = req.body;
   try {
     const map = roleTableMap(role);
-    if (!map) return res.json({success:false,error:'Invalid role.'});
+    if (!map) {
+      const lockout = loginLockout.recordFailure(req, res, 'browser');
+      if (lockout) return lockout;
+      return res.json({success:false,error:'Invalid role.'});
+    }
     const assignmentInfo = {
       'Client':                      {table:'projects',                 fk:'client_id'},
       'Client Project Manager':      {table:'client_pm_assignments',    fk:'client_pm_id'},
@@ -3336,7 +3340,7 @@ app.post('/login', async (req, res) => {
     const selectFields = role==='Client'?'id,company_name,company_email,representative,title,telephone,password_hash,verified,profile_picture,created_at':'id,email,password_hash,verified,profile_picture,created_at';
     const result = await pool.query(`SELECT ${selectFields} FROM ${map.table} WHERE TRIM(LOWER(${map.emailCol}))=TRIM(LOWER($1))`,[loginEmail]);
     if (!result.rows.length) {
-      const lockout = loginLockout.recordFailure(req, res);
+      const lockout = loginLockout.recordFailure(req, res, 'browser');
       if (lockout) return lockout;
       return res.status(401).json({success:false,error:'Account not found.'});
     }
@@ -3538,7 +3542,7 @@ app.post('/client/login', async (req, res) => {
   try {
     const result=await pool.query('SELECT company_email,password_hash FROM clients WHERE company_email=$1',[email]);
     if (!result.rows.length) {
-      const lockout = loginLockout.recordFailure(req, res);
+      const lockout = loginLockout.recordFailure(req, res, 'browser');
       if (lockout) return lockout;
       return res.status(401).json({success:false,error:'Client not found.'});
     }
@@ -8705,7 +8709,11 @@ app.post('/api/complete-milestone', authenticateToken, async (req, res) => {
     if (!milestoneState) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Milestone not found' }); }
     const drivingActivityIds = milestoneState.progress_source === 'activities'
       ? (await client.query(
-        `SELECT id FROM planning_execution WHERE ${activityMilestoneColumn}=$1 AND drives_milestone=TRUE ORDER BY id FOR UPDATE`,
+        `SELECT id FROM planning_execution
+         WHERE ${activityMilestoneColumn}=$1
+           AND side='Contractor'
+           AND (baseline_milestone_id IS NOT NULL OR additional_milestone_id IS NOT NULL)
+         ORDER BY id FOR UPDATE`,
         [milestoneId])).rows.map((activity) => activity.id)
       : [];
     const msRes=await client.query(`SELECT * FROM ${table} WHERE id=$1 AND project_id=$2 FOR UPDATE`,[milestoneId,projectId]);
@@ -9229,7 +9237,8 @@ app.get('/api/planning-execution', authenticateToken, async (req, res) => {
              to_char(end_date, 'YYYY-MM-DD') AS planned_end,
              to_char(actual_end, 'YYYY-MM-DD') AS actual_finish,
              planned_quantity, unit,
-             activity_type, progress_pct, certified_progress_pct, certified_at, baseline_milestone_id, additional_milestone_id, drives_milestone,
+             activity_type, progress_pct, certified_progress_pct, certified_at, baseline_milestone_id, additional_milestone_id,
+             (drives_milestone AND (baseline_milestone_id IS NOT NULL OR additional_milestone_id IS NOT NULL)) AS drives_milestone,
              -- recommended (latest entry only):
              CASE WHEN EXISTS (SELECT 1 FROM workspace_work_center wt WHERE wt.activity_id = pe.id) THEN pe.progress_pct
              ELSE COALESCE((SELECT t.progress_pct FROM planning_execution_tracking t WHERE t.activity_id = pe.id
@@ -9327,6 +9336,12 @@ app.post('/api/fetch-work-center-records', authenticateToken, async (req, res) =
           pe.start_date  AS activity_start_date,
           pe.end_date    AS activity_end_date,
           COALESCE(w.activity_type, pe.activity_type)                AS activity_type,
+          CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+               ELSE w.report_mode END                               AS effective_report_mode,
+          CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_name
+               ELSE w.report_template_name END                      AS effective_report_template_name,
+          CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_url
+               ELSE w.report_template_url END                       AS effective_report_template_url,
           COALESCE(w.standalone_unit, pe.unit)                       AS activity_unit,
           pe.planned_quantity AS activity_planned_quantity,
           pe.done_when AS activity_done_when,
@@ -9387,6 +9402,12 @@ app.post('/api/fetch-work-center-records', authenticateToken, async (req, res) =
           pe.start_date  AS activity_start_date,
           pe.end_date    AS activity_end_date,
           COALESCE(w.activity_type, pe.activity_type)                AS activity_type,
+          CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+               ELSE w.report_mode END                               AS effective_report_mode,
+          CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_name
+               ELSE w.report_template_name END                      AS effective_report_template_name,
+          CASE WHEN w.report_mode = 'inherit' THEN pe.report_template_url
+               ELSE w.report_template_url END                       AS effective_report_template_url,
           COALESCE(w.standalone_unit, pe.unit)                       AS activity_unit,
           pe.planned_quantity AS activity_planned_quantity,
           pe.done_when AS activity_done_when,
@@ -9507,7 +9528,8 @@ app.get('/api/work-center/team-members', authenticateToken, async (req, res) => 
 
 // ── Create task (leaders/PMs only) ────────────────────────────────────────────
 app.post('/api/work-center', authenticateToken,
-  upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 }]),
+  upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 },
+    { name: 'report_template', maxCount: 1 }]),
   requireProjectLifecycleWrite, async (req, res) => {
   try {
     const { user_id, role } = req.user;
@@ -9522,6 +9544,8 @@ app.post('/api/work-center', authenticateToken,
     const endDate = validDate(b.end_date);
     const type = String(b.activity_type || '');
     const priority = String(b.priority || 'normal');
+    const reportMode = String(b.report_mode || 'system');
+    const reportTemplate = req.files?.report_template?.[0] || null;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
     if (!title) return res.status(400).json({ error: 'title is required.' });
     if (!startDate || !endDate || endDate < startDate)
@@ -9538,6 +9562,14 @@ app.post('/api/work-center', authenticateToken,
       return res.status(400).json({ error: 'activity_type must be quantity, count, stages, or percentage.' });
     if (!['low', 'normal', 'high'].includes(priority))
       return res.status(400).json({ error: 'priority must be low, normal, or high.' });
+    if (!['system', 'pdf'].includes(reportMode))
+      return res.status(400).json({ error: 'Choose a valid report format for a standalone task.' });
+    if (reportTemplate && (reportMode !== 'pdf' || !/\.pdf$/i.test(reportTemplate.originalname || '')
+      || reportTemplate.buffer?.subarray(0, 5).toString() !== '%PDF-'
+      || reportTemplate.size > 10 * 1024 * 1024))
+      return res.status(400).json({ error: 'The task report template must be a valid PDF of 10 MB or smaller.' });
+    if (reportMode === 'pdf' && !reportTemplate)
+      return res.status(400).json({ error: 'Upload a PDF report template or select the system report.' });
 
     const planned = b.planned_quantity === '' || b.planned_quantity == null ? null : Number(b.planned_quantity);
     const unit = String(b.unit || '').trim() || null;
@@ -9585,18 +9617,20 @@ app.post('/api/work-center', authenticateToken,
 
     const client = await pool.connect();
     const uploadedAttachmentIds = [];
+    let uploadedReportTemplate = null;
     try {
       await client.query('BEGIN');
       const result = await client.query(`
         INSERT INTO workspace_work_center
           (project_id, title, description, assigned_members, priority, status, start_date, end_date,
            creator_id, creator_role, side, activity_id, activity_type, target_quantity, standalone_unit, weight_pct,
-           location_block, location_floor, location_zone, location_grid, location_drawing)
-        VALUES ($1,$2,$3,$4::jsonb,$5,'ongoing',$6,$7,$8,$9,$10,NULL,$11,$12,$13,100,$14,$15,$16,$17,$18)
+           location_block, location_floor, location_zone, location_grid, location_drawing,
+           report_mode, report_template_name, report_template_id, report_template_url)
+        VALUES ($1,$2,$3,$4::jsonb,$5,'ongoing',$6,$7,$8,$9,$10,NULL,$11,$12,$13,100,$14,$15,$16,$17,$18,$19,NULL,NULL,NULL)
         RETURNING *`,
       [projectId, title, String(b.description || ''), JSON.stringify(members), priority, startDate, endDate,
-       user_id, role, side, type, planned, unit, ...locationValues.map((value) => value || null)]);
-      const task = result.rows[0];
+       user_id, role, side, type, planned, unit, ...locationValues.map((value) => value || null), reportMode]);
+      let task = result.rows[0];
       await client.query(
         `INSERT INTO work_center_task_history
            (task_id, project_id, actor_id, actor_role, action, detail)
@@ -9613,6 +9647,16 @@ app.post('/api/work-center', authenticateToken,
         ...(req.files?.attachments || []),
         ...(req.files?.linked_file || []),
       ];
+      if (reportTemplate) {
+        uploadedReportTemplate = await scheduleCloudinaryUpload(reportTemplate.buffer, reportTemplate.originalname,
+          'work_center/report-templates', 'application/pdf');
+        uploadedAttachmentIds.push({ id: uploadedReportTemplate.public_id, resourceType: uploadedReportTemplate.resource_type || 'raw' });
+        task = (await client.query(
+          `UPDATE workspace_work_center
+           SET report_template_name=$1, report_template_id=$2, report_template_url=$3
+           WHERE id=$4 RETURNING *`,
+          [reportTemplate.originalname, uploadedReportTemplate.public_id, uploadedReportTemplate.secure_url, task.id])).rows[0];
+      }
       for (const file of attachmentFiles) {
         const uploaded = await scheduleCloudinaryUpload(file.buffer, file.originalname, 'work_center/attachments', file.mimetype);
         uploadedAttachmentIds.push({ id: uploaded.public_id, resourceType: uploaded.resource_type || 'raw' });
@@ -9652,7 +9696,8 @@ app.post('/api/work-center', authenticateToken,
 
 // ── Update task (same-side leader only) ──────────────────────────────────────
 app.put('/api/work-center/:taskId', authenticateToken,
-  upload.single('linked_file'), requireProjectLifecycleWrite, async (req, res) => {
+  upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'report_template', maxCount: 1 }]),
+  requireProjectLifecycleWrite, async (req, res) => {
   let client;
   const uploads = createCloudinaryUploadTracker({
     scheduleCloudinaryUpload,
@@ -9660,6 +9705,7 @@ app.put('/api/work-center/:taskId', authenticateToken,
     destroyAsset: (id, resourceType) => destroyStoredAsset({ id, resourceType, r2Storage, cloudinary }),
   });
   let replacedFileId = null;
+  let replacedTemplateId = null;
   try {
     const { user_id, role } = req.user;
     const { taskId }        = req.params;
@@ -9674,7 +9720,8 @@ app.put('/api/work-center/:taskId', authenticateToken,
 
     const side = wcSide(role);
     const taskCheck = await pool.query(
-      `SELECT id, side, linked_file_id FROM workspace_work_center
+      `SELECT id, side, activity_id, linked_file_id, report_mode, report_template_id
+       FROM workspace_work_center
        WHERE id = $1 AND project_id = $2`,
       [taskId, projectId]
     );
@@ -9687,6 +9734,20 @@ app.put('/api/work-center/:taskId', authenticateToken,
       title, description, work_package, assigned_members,
       priority, status, start_date, end_date,
     } = req.body;
+    const reportMode = req.body.report_mode == null ? null : String(req.body.report_mode);
+    const reportTemplate = req.files?.report_template?.[0] || null;
+    const validReportModes = taskCheck.rows[0].activity_id == null
+      ? ['system', 'pdf'] : ['inherit', 'system', 'pdf'];
+    if (reportMode != null && !validReportModes.includes(reportMode))
+      return res.status(400).json({ error: 'Choose a valid report format for this task.' });
+    if (reportTemplate && (reportMode !== 'pdf' || !/\.pdf$/i.test(reportTemplate.originalname || '')
+      || reportTemplate.buffer?.subarray(0, 5).toString() !== '%PDF-'
+      || reportTemplate.size > 10 * 1024 * 1024))
+      return res.status(400).json({ error: 'The task report template must be a valid PDF of 10 MB or smaller.' });
+    if (reportMode === 'pdf' && !reportTemplate && !taskCheck.rows[0].report_template_id)
+      return res.status(400).json({ error: 'Upload a PDF report template or select another report format.' });
+    if (reportTemplate && reportMode !== 'pdf')
+      return res.status(400).json({ error: 'Remove the task template or select PDF reporting.' });
 
     if (priority !== undefined && !['low','normal','high'].includes(priority))
       return res.status(400).json({ error: 'priority must be low, normal, or high.' });
@@ -9737,13 +9798,30 @@ app.put('/api/work-center/:taskId', authenticateToken,
     if (end_date         !== undefined) push('end_date',         end_date);
     for (const [column, value] of Object.entries(locationUpdates)) push(column, value);
 
-    if (req.file) {
+    const linkedFile = req.files?.linked_file?.[0] || null;
+    if (linkedFile) {
       // The old file is removed only after the new one is saved and the update has committed.
       replacedFileId = taskCheck.rows[0].linked_file_id || null;
-      const uploaded = await uploads.upload(req.file.buffer, req.file.originalname, 'work_center/tasks');
-      push('linked_file_name', req.file.originalname);
+      const uploaded = await uploads.upload(linkedFile.buffer, linkedFile.originalname, 'work_center/tasks');
+      push('linked_file_name', linkedFile.originalname);
       push('linked_file_id',   uploaded.public_id);
       push('linked_file_url',  uploaded.secure_url);
+    }
+    if (reportMode != null) {
+      push('report_mode', reportMode);
+      if (reportMode !== 'pdf') {
+        replacedTemplateId = taskCheck.rows[0].report_template_id || null;
+        push('report_template_name', null);
+        push('report_template_id', null);
+        push('report_template_url', null);
+      } else if (reportTemplate) {
+        replacedTemplateId = taskCheck.rows[0].report_template_id || null;
+        const uploaded = await uploads.upload(reportTemplate.buffer, reportTemplate.originalname,
+          'work_center/report-templates', 'application/pdf');
+        push('report_template_name', reportTemplate.originalname);
+        push('report_template_id', uploaded.public_id);
+        push('report_template_url', uploaded.secure_url);
+      }
     }
 
     if (!setClauses.length) return res.status(400).json({ error: 'No fields to update.' });
@@ -9782,6 +9860,15 @@ app.put('/api/work-center/:taskId', authenticateToken,
           if (removed?.result === 'ok') break;
         } catch (cleanupError) {
           console.error('PUT /api/work-center/:taskId: could not remove the replaced file', replacedFileId, cleanupError.message);
+        }
+        if (replacedTemplateId) {
+          try {
+            const removed = await destroyStoredAsset({ id: replacedTemplateId, resourceType: 'raw', r2Storage, cloudinary });
+            if (!['ok', 'not found'].includes(removed?.result))
+              console.error('PUT /api/work-center/:taskId: could not remove the replaced report template', replacedTemplateId);
+          } catch (cleanupError) {
+            console.error('PUT /api/work-center/:taskId: could not remove the replaced report template', replacedTemplateId, cleanupError.message);
+          }
         }
       }
     }

@@ -20,7 +20,7 @@
 //     wcSide, isWCLeader, sideRoles, notify, flowKey,     // same dependencies as workCenterRoutes.js
 //   });
 
-import { certifiedAfterDecision, respondByDate } from './progressRules.js';
+import { certifiedAfterDecision, respondByDate, drivesMilestone } from './progressRules.js';
 import { syncMilestone } from './planningRoutes.js';
 import { createCloudinaryUploadTracker } from './cloudinaryUploadTracker.js';
 import { buildActivityReport } from './activityReport.js';
@@ -92,7 +92,7 @@ export async function closeIfCertified(client, activityId, actor, { allowProgres
 
 async function syncLinkedMilestone(client, act, actor) {
   const kind = act.baseline_milestone_id ? 'baseline' : act.additional_milestone_id ? 'additional' : null;
-  if (!kind || !act.drives_milestone) return null;
+  if (!kind || !drivesMilestone(act)) return null;
   const id = act.baseline_milestone_id || act.additional_milestone_id;
   const table = kind === 'baseline' ? 'milestones' : 'additional_milestones';
   const col = kind === 'baseline' ? 'baseline_milestone_id' : 'additional_milestone_id';
@@ -333,6 +333,7 @@ export function registerVerificationRoutes(app, deps) {
       if (!act || act.side !== 'Contractor') throw new HttpError(404, 'Contractor activity not found.');
       if (!(await isMember(deps, act.project_id, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       if (act.status === 'closed') throw new HttpError(409, 'This activity is closed.');
+      if (!drivesMilestone(act)) throw new HttpError(409, 'Link this activity to a milestone before asking for a review.');
 
       const today = (await client.query(`SELECT to_char(CURRENT_DATE, 'YYYY-MM-DD') AS d, to_char(CURRENT_DATE + 1, 'YYYY-MM-DD') AS d1`)).rows[0];
       const cutOff = b.cutOffDate || today.d;
@@ -699,7 +700,7 @@ export function registerVerificationRoutes(app, deps) {
       client = await pool.connect();
       await client.query('BEGIN');
       const act = await loadActivity(client, parseInt(req.params.activityId, 10), true);
-      if (!act || act.side !== 'Contractor') throw new HttpError(404, 'Contractor activity not found.');
+      if (!act || act.side !== 'Contractor' || !drivesMilestone(act)) throw new HttpError(404, 'Activity not found.');
       if (!(await isMember(deps, act.project_id, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       if (act.status === 'closed') throw new HttpError(409, 'This activity is closed.');
       const item = (await client.query(
@@ -939,6 +940,7 @@ export function registerVerificationRoutes(app, deps) {
       const act = await loadActivity(pool, parseInt(req.params.activityId, 10));
       if (!act) throw new HttpError(404, 'Activity not found.');
       if (!(await isMember(deps, act.project_id, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
+      if (s === 'Consultant' && !drivesMilestone(act)) throw new HttpError(404, 'Activity not found.');
       const verifications = (await pool.query(
         `SELECT v.*, (v.status = 'pending' AND v.respond_by < CURRENT_DATE) AS overdue, ${SEEN_SQL},
                 COALESCE((SELECT json_agg(s ORDER BY s.order_no) FROM verification_signers s WHERE s.verification_id = v.id), '[]') AS signers,

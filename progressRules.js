@@ -198,13 +198,23 @@ export function visibleProgress(viewerSide, { claimed, certified, lastVerifiedAt
 // ── milestones ───────────────────────────────────────────────────────────────
 
 /** Share of the milestone covered by contractor activities (weights of the activities that drive it). */
+// An activity counts toward a milestone only when it belongs to the contractor side AND is linked to a milestone.
+// An unlinked contractor activity is private work: nothing is certified and no other side can see it.
+export function drivesMilestone(activity) {
+  if (!activity) return false;
+  if (activity.side == null) return activity.drives_milestone === true;
+  return activity.side === 'Contractor' && Boolean(activity.baseline_milestone_id || activity.additional_milestone_id);
+}
+
+const drivingActivity = (activity) => drivesMilestone(activity);
+
 export function milestoneCoverage(activities) {
-  return round2((activities || []).filter((a) => a.drives_milestone).reduce((t, a) => t + (Number(a.milestone_weight_pct) || 0), 0));
+  return round2((activities || []).filter(drivingActivity).reduce((t, a) => t + (Number(a.milestone_weight_pct) || 0), 0));
 }
 
 /** Derived milestone progress: weighted sum of certified activity progress, contractor activities only. */
 export function milestoneDerivedProgress(activities) {
-  const sum = (activities || []).filter((a) => a.drives_milestone)
+  const sum = (activities || []).filter(drivingActivity)
     .reduce((t, a) => t + (Number(a.milestone_weight_pct) || 0) * clampPct(a.certified_progress_pct), 0);
   return round2(clampPct(sum / 100));
 }
@@ -232,7 +242,7 @@ export function checkOverride({ value, derived, reason }) {
 /** Can the milestone be completed? Returns { ok, reasons }. */
 export function canCompleteMilestone({ activities, breakdownOpen = false, overrideActive = false, openRework = false }) {
   const reasons = [];
-  const drivers = (activities || []).filter((a) => a.drives_milestone);
+  const drivers = (activities || []).filter(drivingActivity);
   if (!drivers.length) reasons.push('No contractor activity is linked to this milestone.');
   if (milestoneCoverage(activities) !== 100) reasons.push('Activity weights must add up to 100.');
   if (drivers.some((a) => !Number.isFinite(Number(a.certified_progress_pct)) || Number(a.certified_progress_pct) < 100))

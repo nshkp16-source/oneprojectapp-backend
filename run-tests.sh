@@ -35,7 +35,10 @@ load() {
            "$HERE/migrations/2026-11-12-wc-report-edit-delete.sql" \
            "$HERE/migrations/2026-11-12-activity-report.sql" \
            "$HERE/migrations/2026-11-25-wc-progress-review.sql" \
-           "$HERE/migrations/2026-12-13-milestone-progress-permissions.sql"; do
+           "$HERE/migrations/2026-12-13-milestone-progress-permissions.sql" \
+           "$HERE/migrations/2026-12-15-milestone-driving-activities.sql" \
+           "$HERE/migrations/2026-12-15-activity-custom-reports.sql" \
+           "$HERE/migrations/2026-12-16-custom-progress-reporting.sql"; do
     $PSQL -d "$DB" -f "$f" > /dev/null 2>/tmp/run-tests-load.err || { echo "Failed loading $f"; cat /tmp/run-tests-load.err; exit 1; }
   done
 }

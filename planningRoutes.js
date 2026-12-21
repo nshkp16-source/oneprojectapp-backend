@@ -2,7 +2,7 @@
 import {
   ACTIVITY_TYPES, splitEqual, weightsValid, rebalanceForNew, rebalanceAfterRemoval, activityProgress,
   milestoneDerivedProgress, milestoneCoverage, effectiveMilestoneProgress, delayDays,
-  checkOverride, canCompleteMilestone, visibleProgress,
+  checkOverride, canCompleteMilestone, visibleProgress, drivesMilestone,
 } from './progressRules.js';
 import { createCloudinaryUploadTracker } from './cloudinaryUploadTracker.js';
 import { buildActivityReport, shapeReportForViewer } from './activityReport.js';
@@ -32,6 +32,20 @@ const dateOnly = (v) => {
   return String(v || '').slice(0, 10);
 };
 const round3 = (x) => Math.round((Number(x) + Number.EPSILON) * 1000) / 1000;
+const REPORT_TEMPLATE_MAX_BYTES = 10 * 1024 * 1024;
+
+function reportMode(value, fallback = 'system') {
+  const mode = String(value || fallback);
+  if (!['inherit', 'system', 'pdf'].includes(mode)) throw new HttpError(400, 'Choose a valid report format.');
+  return mode;
+}
+
+function requirePdf(file, label) {
+  if (!file) throw new HttpError(400, `${label} is required when PDF reporting is selected.`);
+  if (file.size > REPORT_TEMPLATE_MAX_BYTES) throw new HttpError(400, `${label} must be 10 MB or smaller.`);
+  if (!/\.pdf$/i.test(file.originalname || '') || file.buffer?.subarray(0, 5).toString() !== '%PDF-')
+    throw new HttpError(400, `${label} must be a valid PDF file.`);
+}
 
 const DEFAULT_TYPE = { Contractor: 'quantity', Consultant: 'count', Client: 'stages' };
 
@@ -126,9 +140,11 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
   if (!ms) return null;
 
   const acts = (await client.query(
-    `SELECT id, title, status, drives_milestone, milestone_weight_pct, certified_progress_pct
+    `SELECT id, title, side, status, baseline_milestone_id, additional_milestone_id,
+            drives_milestone, milestone_weight_pct, certified_progress_pct
      FROM planning_execution WHERE ${m.col} = $1 ORDER BY id`, [milestoneId])).rows;
-  const drivers = acts.filter((a) => a.drives_milestone);
+  const drivers = acts.map((a) => ({ ...a, drives_milestone: drivesMilestone(a) }))
+    .filter((a) => a.drives_milestone);
 
   const breakdownCol = kind === 'baseline' ? 'baseline_milestone_id' : 'additional_milestone_id';
   let open = (await client.query(
@@ -245,7 +261,7 @@ function validateStages(stages) {
   return list;
 }
 
-async function insertTask(client, ctx, task, share, stages, file = null) {
+async function insertTask(client, ctx, task, share, stages, file = null, reportTemplate = null) {
   const members = parseJson(task.assigned_members, [], 'assigned_members');
   await assertTeamMembers(client, ctx.projectId, ctx.side, members);
   const start = task.start_date || ctx.start_date;
@@ -255,19 +271,26 @@ async function insertTask(client, ctx, task, share, stages, file = null) {
     throw new HttpError(400, `Task "${task.title}" must stay inside the activity dates (${ctx.start_date} to ${ctx.end_date}).`);
   if (!['low', 'normal', 'high'].includes(task.priority || 'normal'))
     throw new HttpError(400, 'priority must be low, normal, or high.');
+  const taskReportMode = reportMode(task.report_mode, 'inherit');
+  if (taskReportMode === 'pdf' && !reportTemplate)
+    throw new HttpError(400, `Task "${task.title}" needs a PDF report template.`);
+  if (taskReportMode !== 'pdf' && reportTemplate)
+    throw new HttpError(400, `Task "${task.title}" has a template but is not set to PDF reporting.`);
 
   const row = (await client.query(`
     INSERT INTO workspace_work_center
       (project_id, title, description, work_package, assigned_members, priority, status,
        start_date, end_date, creator_id, creator_role, side, activity_id, weight_pct, target_quantity,
        linked_file_name, linked_file_id, linked_file_url,
+       report_mode, report_template_name, report_template_id, report_template_url,
        location_block, location_floor, location_zone, location_grid, location_drawing)
-    VALUES ($1,$2,$3,$4,$5::jsonb,$6,'ongoing',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+    VALUES ($1,$2,$3,$4,$5::jsonb,$6,'ongoing',$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
     RETURNING *`,
     [ctx.projectId, String(task.title).trim(), task.description || '', task.work_package || '',
      JSON.stringify(members), task.priority || 'normal', start, end,
      ctx.userId, ctx.role, ctx.side, ctx.activityId, share.weight_pct, share.target_quantity,
      file?.name || null, file?.id || null, file?.url || null,
+     taskReportMode, reportTemplate?.name || null, reportTemplate?.id || null, reportTemplate?.url || null,
      task.location_block || null, task.location_floor || null, task.location_zone || null,
      task.location_grid || null, task.location_drawing || null])).rows[0];
 
@@ -453,6 +476,10 @@ function registerActivityRoutes(app, deps) {
       const canViewContractorActivity = ['Consultant', 'Client'].includes(viewerSide) && activity.side === 'Contractor';
       if (!viewerSide || (viewerSide !== activity.side && !canViewContractorActivity))
         throw new HttpError(403, 'You cannot view this activity.');
+      // Another side only sees a contractor activity once it counts toward a milestone. The answer is the same
+      // as for an activity that does not exist, so ids cannot be used to find private work.
+      if (viewerSide !== activity.side && !drivesMilestone(activity)) throw new HttpError(404, 'Activity not found.');
+      activity.drives_milestone = drivesMilestone(activity);
 
       const clientView = viewerSide === 'Client';
       const consultantView = viewerSide === 'Consultant' && activity.side === 'Contractor';
@@ -552,6 +579,23 @@ function registerActivityRoutes(app, deps) {
       const plannedResources = activity.side === viewerSide ? (await pool.query(
         `SELECT id, task_id, resource_type AS type, name, planned_quantity, unit, planned_hours
          FROM planned_resources WHERE activity_id = $1 ORDER BY task_id NULLS FIRST, id`, [activityId])).rows : undefined;
+      const customReports = (await pool.query(
+        `SELECT id, report_date, progress_pct, quantity_done, summary, issues,
+                share_with_consultant, share_with_client, file_name, file_id, file_url,
+                mime_type, resource_type, uploaded_by_role, created_at
+         FROM activity_custom_reports
+         WHERE activity_id = $1 AND project_id = $2
+           AND (
+             $3 = 'Contractor'
+             OR ($3 = 'Consultant' AND share_with_consultant = TRUE)
+             OR ($3 = 'Client' AND share_with_client = TRUE)
+           )
+         ORDER BY report_date DESC, id DESC`,
+        [activityId, projectId, viewerSide])).rows.map((row) => ({
+          ...row,
+          progress_pct: row.progress_pct == null ? null : Number(row.progress_pct),
+          quantity_done: row.quantity_done == null ? null : Number(row.quantity_done),
+        }));
       // The consultant sees the approved work of each task (titles, shares and approved figures), never the members,
       // notes or report details. Report details and files reach the consultant only when the contractor shares them.
       const workByTask = consultantView ? (await pool.query(
@@ -575,6 +619,7 @@ function registerActivityRoutes(app, deps) {
       return res.json({
         activity: visibleActivity,
         attachments,
+        custom_reports: customReports,
         planned_resources: plannedResources,
         work_by_task: workByTask,
         activity_summary: consultantView ? {
@@ -601,6 +646,130 @@ function registerActivityRoutes(app, deps) {
       });
     } catch (err) { return fail(res, err, 'GET /api/planning-execution/:activityId/activity-card:'); }
   });
+
+  // A custom report is a short structured summary plus one uploaded PDF. The core progress fields
+  // remain structured for the card and milestone logic; the PDF is the document source for Preview.
+  app.post('/api/planning-execution/:activityId/custom-report', authenticateToken,
+    upload.single('pdf'), requireProjectLifecycleWrite, async (req, res) => {
+      const uploads = createCloudinaryUploadTracker(deps);
+      let client;
+      try {
+        const projectId = parseInt(req.body?.projectId, 10);
+        const activityId = parseInt(req.params.activityId, 10);
+        const { user_id: userId, role } = req.user;
+        if (!projectId || !activityId) throw new HttpError(400, 'projectId and activityId are required.');
+        if (!isWCLeader(role)) throw new HttpError(403, 'Only a contractor leader or PM can add a custom report.');
+        if (!isDate(req.body?.reportDate)) throw new HttpError(400, 'reportDate must be a valid date.');
+        const summary = String(req.body?.summary || '').trim();
+        if (!summary) throw new HttpError(400, 'summary is required.');
+        if (summary.length > 2000) throw new HttpError(400, 'summary must be 2,000 characters or fewer.');
+        if (!req.file) throw new HttpError(400, 'A PDF report is required.');
+        if (req.file.mimetype !== 'application/pdf' && !req.file.originalname?.toLowerCase().endsWith('.pdf'))
+          throw new HttpError(400, 'The report must be a PDF.');
+
+        let progressPct = null;
+        if (req.body?.progressPct !== '' && req.body?.progressPct != null) {
+          progressPct = Number(req.body.progressPct);
+          if (!Number.isFinite(progressPct) || progressPct < 0 || progressPct > 100)
+            throw new HttpError(400, 'progressPct must be between 0 and 100.');
+        }
+        let quantityDone = null;
+        if (req.body?.quantityDone !== '' && req.body?.quantityDone != null) {
+          quantityDone = Number(req.body.quantityDone);
+          if (!Number.isFinite(quantityDone) || quantityDone < 0)
+            throw new HttpError(400, 'quantityDone must be zero or greater.');
+        }
+        const issues = String(req.body?.issues || '').trim() || null;
+        const shareWithConsultant = String(req.body?.shareWithConsultant ?? 'true') !== 'false';
+        const shareWithClient = String(req.body?.shareWithClient ?? 'false') === 'true';
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const activity = (await client.query(
+          `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+          [activityId, projectId])).rows[0];
+        if (!activity) throw new HttpError(404, 'Activity not found.');
+        if (activity.side !== 'Contractor' || wcSide(role) !== 'Contractor')
+          throw new HttpError(403, 'Only contractor-side leaders can add a custom report.');
+        if (!isActivityCreator(activity, userId, role))
+          throw new HttpError(403, 'Only the activity creator can add a custom report.');
+        if (!(await isMember(deps, projectId, userId, role)))
+          throw new HttpError(403, 'You are not a member of this project.');
+
+        const uploaded = await uploads.upload(
+          req.file.buffer, req.file.originalname, 'planning_execution/custom-reports', req.file.mimetype);
+        if (!uploaded?.secure_url || !uploaded?.public_id)
+          throw new HttpError(502, 'The PDF could not be stored.');
+
+        const row = (await client.query(
+          `INSERT INTO activity_custom_reports
+             (project_id, activity_id, report_date, progress_pct, quantity_done, summary, issues,
+              share_with_consultant, share_with_client, file_name, file_id, file_url,
+              mime_type, resource_type, uploaded_by_id, uploaded_by_role)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+           RETURNING id, report_date, progress_pct, quantity_done, summary, issues,
+                     share_with_consultant, share_with_client, file_name, file_id, file_url,
+                     mime_type, resource_type, created_at`,
+          [projectId, activityId, req.body.reportDate, progressPct, quantityDone, summary, issues,
+           shareWithConsultant, shareWithClient, req.file.originalname, uploaded.public_id,
+           uploaded.secure_url, req.file.mimetype || 'application/pdf',
+           uploaded.resource_type || 'raw', userId, role])).rows[0];
+        await client.query('COMMIT');
+        uploads.keepAll();
+        return res.status(201).json({
+          custom_report: {
+            ...row,
+            progress_pct: row.progress_pct == null ? null : Number(row.progress_pct),
+            quantity_done: row.quantity_done == null ? null : Number(row.quantity_done),
+          },
+        });
+      } catch (err) {
+        if (client) await client.query('ROLLBACK').catch(() => {});
+        await uploads.discard();
+        return fail(res, err, 'POST /api/planning-execution/:activityId/custom-report:');
+      } finally {
+        if (client) client.release();
+      }
+    });
+
+  app.delete('/api/planning-execution/:activityId/custom-report/:reportId', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+      let client;
+      try {
+        const projectId = parseInt(req.query.projectId, 10);
+        const activityId = parseInt(req.params.activityId, 10);
+        const reportId = parseInt(req.params.reportId, 10);
+        const { user_id: userId, role } = req.user;
+        if (!projectId || !activityId || !reportId)
+          throw new HttpError(400, 'projectId, activityId and reportId are required.');
+        if (!isWCLeader(role)) throw new HttpError(403, 'Only a contractor leader or PM can remove a custom report.');
+        client = await pool.connect();
+        await client.query('BEGIN');
+        const activity = (await client.query(
+          `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+          [activityId, projectId])).rows[0];
+        if (!activity || activity.side !== 'Contractor' || wcSide(role) !== 'Contractor')
+          throw new HttpError(404, 'Activity not found.');
+        if (!isActivityCreator(activity, userId, role))
+          throw new HttpError(403, 'Only the activity creator can remove a custom report.');
+        const report = (await client.query(
+          `SELECT id, file_id, resource_type FROM activity_custom_reports
+           WHERE id = $1 AND activity_id = $2 AND project_id = $3 FOR UPDATE`,
+          [reportId, activityId, projectId])).rows[0];
+        if (!report) throw new HttpError(404, 'Custom report not found.');
+        await client.query('DELETE FROM activity_custom_reports WHERE id = $1', [reportId]);
+        await client.query('COMMIT');
+        if (deps.destroyAsset) await deps.destroyAsset(report.file_id, report.resource_type || 'raw').catch(() => {});
+        else if (deps.cloudinary?.uploader)
+          await deps.cloudinary.uploader.destroy(report.file_id, { resource_type: report.resource_type || 'raw' }).catch(() => {});
+        return res.json({ success: true });
+      } catch (err) {
+        if (client) await client.query('ROLLBACK').catch(() => {});
+        return fail(res, err, 'DELETE /api/planning-execution/:activityId/custom-report/:reportId:');
+      } finally {
+        if (client) client.release();
+      }
+    });
 
   // One report for the Overview screen and the PDF. A past certificate returns its frozen copy.
   app.get('/api/planning-execution/:activityId/activity-report', authenticateToken, async (req, res) => {
@@ -633,6 +802,10 @@ function registerActivityRoutes(app, deps) {
       const canViewContractorActivity = ['Consultant', 'Client'].includes(viewerSide) && activity.side === 'Contractor';
       if (!viewerSide || (viewerSide !== activity.side && !canViewContractorActivity))
         throw new HttpError(403, 'You cannot view this activity.');
+      // Another side only sees a contractor activity once it counts toward a milestone. The answer is the same
+      // as for an activity that does not exist, so ids cannot be used to find private work.
+      if (viewerSide !== activity.side && !drivesMilestone(activity)) throw new HttpError(404, 'Activity not found.');
+      activity.drives_milestone = drivesMilestone(activity);
       const mode = viewerSide === 'Client' ? 'client' : (viewerSide === 'Consultant' && activity.side === 'Contractor') ? 'consultant' : 'own';
 
       let report = null;
@@ -666,7 +839,8 @@ function registerActivityRoutes(app, deps) {
   });
 
   app.put('/api/planning-execution/:activityId/plan', authenticateToken,
-    upload.single('linked_file'), requireProjectLifecycleWrite, async (req, res) => {
+    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'report_template', maxCount: 1 }]),
+    requireProjectLifecycleWrite, async (req, res) => {
     let client;
     const uploads = createCloudinaryUploadTracker(deps);
     try {
@@ -761,9 +935,25 @@ function registerActivityRoutes(app, deps) {
         if (!weightsValid(weights)) throw new HttpError(409, 'Existing task weights are invalid; fix the task breakdown before editing this activity.');
       }
 
+      const planFile = legacyFile(req);
       let file = null;
-      if (req.file) {
-        file = await uploads.upload(req.file.buffer, req.file.originalname, 'planning_execution/plans', req.file.mimetype);
+      if (planFile) {
+        file = await uploads.upload(planFile.buffer, planFile.originalname, 'planning_execution/plans', planFile.mimetype);
+      }
+      const requestedReportMode = reportMode(req.body?.report_mode, activity.report_mode || 'system');
+      if (!['system', 'pdf'].includes(requestedReportMode))
+        throw new HttpError(400, 'Choose either the system report or PDF reporting for this activity.');
+      const newReportTemplate = req.files?.report_template?.[0] || null;
+      if (newReportTemplate) requirePdf(newReportTemplate, 'The activity report template');
+      if (requestedReportMode === 'pdf' && !newReportTemplate && !activity.report_template_id)
+        throw new HttpError(400, 'Upload a PDF report template or select the system report.');
+      if (requestedReportMode !== 'pdf' && newReportTemplate)
+        throw new HttpError(400, 'Remove the activity template or select PDF reporting.');
+      let storedReportTemplate = null;
+      if (newReportTemplate) {
+        const up = await uploads.upload(newReportTemplate.buffer, newReportTemplate.originalname,
+          'planning_execution/report-templates', 'application/pdf');
+        storedReportTemplate = { name: newReportTemplate.originalname, id: up.public_id, url: up.secure_url };
       }
       const updated = (await client.query(`
         UPDATE planning_execution SET
@@ -772,11 +962,20 @@ function registerActivityRoutes(app, deps) {
           linked_file_name = COALESCE($9, linked_file_name),
           linked_file_id = COALESCE($10, linked_file_id),
           linked_file_url = COALESCE($11, linked_file_url),
+          report_mode = $12,
+          report_template_name = CASE WHEN $12 = 'system' THEN NULL ELSE COALESCE($13, report_template_name) END,
+          report_template_id = CASE WHEN $12 = 'system' THEN NULL ELSE COALESCE($14, report_template_id) END,
+          report_template_url = CASE WHEN $12 = 'system' THEN NULL ELSE COALESCE($15, report_template_url) END,
           updated_at = NOW()
-        WHERE id = $12 RETURNING *`,
+        WHERE id = $16 RETURNING *`,
       [title, req.body.description || '', req.body.done_when || '', start, end, type,
        measured ? plannedQuantity : null, measured ? unit : null,
-       req.file?.originalname || null, file?.public_id || null, file?.secure_url || null, activityId])).rows[0];
+       planFile?.originalname || null, file?.public_id || null, file?.secure_url || null,
+       requestedReportMode, storedReportTemplate?.name || null, storedReportTemplate?.id || null,
+       storedReportTemplate?.url || null, activityId])).rows[0];
+      const replacedTemplateId = activity.report_template_id
+        && (requestedReportMode === 'system' || (storedReportTemplate && storedReportTemplate.id !== activity.report_template_id))
+        ? activity.report_template_id : null;
 
       if (Object.prototype.hasOwnProperty.call(req.body || {}, 'planned_resources')) {
         await syncActivityPlannedResources(
@@ -792,7 +991,22 @@ function registerActivityRoutes(app, deps) {
       }
       await client.query('COMMIT');
       uploads.keepAll();
-      return res.json({ success: true, activity: updated });
+      let cleanupWarning = null;
+      if (replacedTemplateId) {
+        try {
+          const result = deps.destroyAsset
+            ? await deps.destroyAsset(replacedTemplateId, 'raw')
+            : deps.cloudinary?.uploader
+              ? await deps.cloudinary.uploader.destroy(replacedTemplateId, { resource_type: 'raw' })
+              : null;
+          if (!['ok', 'not found'].includes(result?.result))
+            cleanupWarning = 'The previous PDF template could not be removed from file storage.';
+        } catch (cleanupError) {
+          console.error('Activity report template cleanup failed:', cleanupError);
+          cleanupWarning = 'The previous PDF template could not be removed from file storage.';
+        }
+      }
+      return res.json({ success: true, activity: updated, cleanup_warning: cleanupWarning });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       await uploads.discard();
@@ -802,7 +1016,8 @@ function registerActivityRoutes(app, deps) {
 
   // Create an activity, its tasks (with weights and stages) and the milestone link in one transaction.
   app.post('/api/planning-execution/create-with-tasks', authenticateToken,
-    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 }]),
+    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 },
+      { name: 'report_template', maxCount: 1 }, { name: 'task_report_templates', maxCount: 20 }]),
     requireProjectLifecycleWrite, async (req, res) => {
     let client;
     const uploads = createCloudinaryUploadTracker(deps);
@@ -832,6 +1047,13 @@ function registerActivityRoutes(app, deps) {
       const taskInputs = parseJson(b.tasks, [], 'tasks');
       if (!Array.isArray(taskInputs)) throw new HttpError(400, 'tasks must be a list.');
       if (taskInputs.some((t) => !String(t.title || '').trim())) throw new HttpError(400, 'Every task needs a title.');
+      const activityReportMode = reportMode(b.report_mode, 'system');
+      if (!['system', 'pdf'].includes(activityReportMode))
+        throw new HttpError(400, 'Choose either the system report or PDF reporting for this activity.');
+      const activityTemplate = req.files?.report_template?.[0] || null;
+      if (activityReportMode === 'pdf') requirePdf(activityTemplate, 'The activity report template');
+      else if (activityTemplate) throw new HttpError(400, 'Remove the activity template or select PDF reporting.');
+      const taskTemplateFiles = req.files?.task_report_templates || [];
       const shares = resolveTaskShares(type, planned, taskInputs);
       const stageSets = taskInputs.map((t) => (type === 'stages' ? validateStages(t.stages) : []));
 
@@ -846,6 +1068,12 @@ function registerActivityRoutes(app, deps) {
       if (planFile) {
         const up = await uploads.upload(planFile.buffer, planFile.originalname, 'planning_execution/plans', planFile.mimetype);
         file = { name: planFile.originalname, id: up.public_id, url: up.secure_url };
+      }
+      let storedActivityTemplate = null;
+      if (activityTemplate) {
+        const up = await uploads.upload(activityTemplate.buffer, activityTemplate.originalname,
+          'planning_execution/report-templates', 'application/pdf');
+        storedActivityTemplate = { name: activityTemplate.originalname, id: up.public_id, url: up.secure_url };
       }
 
       client = await pool.connect();
@@ -885,7 +1113,10 @@ function registerActivityRoutes(app, deps) {
           }
           const sibs = (await client.query(
             `SELECT id, milestone_weight_pct FROM planning_execution
-             WHERE ${m.col} = $1 AND drives_milestone ORDER BY id FOR UPDATE`, [milestoneId])).rows;
+             WHERE ${m.col} = $1
+               AND side = 'Contractor'
+               AND (baseline_milestone_id IS NOT NULL OR additional_milestone_id IS NOT NULL)
+             ORDER BY id FOR UPDATE`, [milestoneId])).rows;
           if (!sibs.length) milestoneWeight = 100;
           else {
             const asked = b.milestone_weight_pct == null || b.milestone_weight_pct === '' ? undefined : Number(b.milestone_weight_pct);
@@ -904,13 +1135,16 @@ function registerActivityRoutes(app, deps) {
           (project_id, side, milestone_name, title, description, start_date, end_date,
            planned_quantity, unit,
            linked_file_name, linked_file_id, linked_file_url, status, creator_id, creator_role,
-           activity_type, done_when, baseline_milestone_id, additional_milestone_id, milestone_weight_pct)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'not_yet_started',$13,$14,$15,$16,$17,$18,$19)
+           activity_type, done_when, baseline_milestone_id, additional_milestone_id, milestone_weight_pct,
+           report_mode, report_template_name, report_template_id, report_template_url)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'not_yet_started',$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
         RETURNING *`,
         [projectId, side, milestoneTitle,
          String(b.title).trim(), b.description || '', b.start_date, b.end_date,
          planned, unit, file.name, file.id, file.url, userId, role,
-         type, String(b.done_when || '').trim() || null, baselineId, additionalId, milestoneWeight])).rows[0];
+         type, String(b.done_when || '').trim() || null, baselineId, additionalId, milestoneWeight,
+         activityReportMode, storedActivityTemplate?.name || null, storedActivityTemplate?.id || null,
+         storedActivityTemplate?.url || null])).rows[0];
       await insertPlannedResources(client, projectId, activity.id, null, plannedResources);
       if (attachmentFiles(req).length) await saveAttachments(client, attachmentFiles(req), {
         projectId, entityType: 'planning_activity', entityId: activity.id, userId, role,
@@ -918,8 +1152,22 @@ function registerActivityRoutes(app, deps) {
 
       const ctx = { projectId, side, userId, role, activityId: activity.id, type, start_date: b.start_date, end_date: b.end_date };
       const tasks = [];
-      for (let i = 0; i < taskInputs.length; i++)
-        tasks.push(await insertTask(client, ctx, taskInputs[i], shares[i], stageSets[i]));
+      for (let i = 0; i < taskInputs.length; i++) {
+        const taskInput = taskInputs[i];
+        const taskMode = reportMode(taskInput.report_mode, 'inherit');
+        const templateIndex = taskInput.report_template_index == null || taskInput.report_template_index === ''
+          ? null : Number(taskInput.report_template_index);
+        const templateFile = templateIndex == null ? null : taskTemplateFiles[templateIndex];
+        if (taskMode === 'pdf') requirePdf(templateFile, `Task "${taskInput.title}" report template`);
+        else if (templateFile) throw new HttpError(400, `Task "${taskInput.title}" has a template but is not set to PDF reporting.`);
+        let storedTaskTemplate = null;
+        if (templateFile) {
+          const up = await uploads.upload(templateFile.buffer, templateFile.originalname,
+            'planning_execution/report-templates', 'application/pdf');
+          storedTaskTemplate = { name: templateFile.originalname, id: up.public_id, url: up.secure_url };
+        }
+        tasks.push(await insertTask(client, ctx, taskInput, shares[i], stageSets[i], null, storedTaskTemplate));
+      }
 
       if (siblingWeights) {
         await client.query(
@@ -948,7 +1196,8 @@ function registerActivityRoutes(app, deps) {
   // Add a task to an existing activity. With preview=true nothing is written: the response shows the
   // weights and the activity progress before and after, so the leader can confirm.
   app.post('/api/planning-execution/:activityId/tasks', authenticateToken,
-    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 }]),
+    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'attachments', maxCount: 20 },
+      { name: 'report_template', maxCount: 1 }]),
     requireProjectLifecycleWrite, async (req, res) => {
     let client;
     const uploads = createCloudinaryUploadTracker(deps);
@@ -1019,9 +1268,20 @@ function registerActivityRoutes(app, deps) {
       const newWeight = after[after.length - 1];
       const ctx = { projectId: act.project_id, side, userId, role, activityId, type: act.activity_type,
                     start_date: dateOnly(act.start_date), end_date: dateOnly(act.end_date) };
+      const taskReportMode = reportMode(task.report_mode, 'inherit');
+      const reportTemplate = req.files?.report_template?.[0] || null;
+      if (taskReportMode === 'pdf') requirePdf(reportTemplate, 'The task report template');
+      else if (reportTemplate) throw new HttpError(400, 'Remove the task template or select PDF reporting.');
+      let storedTaskTemplate = null;
+      if (reportTemplate) {
+        const up = await uploads.upload(reportTemplate.buffer, reportTemplate.originalname,
+          'planning_execution/report-templates', 'application/pdf');
+        storedTaskTemplate = { name: reportTemplate.originalname, id: up.public_id, url: up.secure_url };
+      }
       const created = await insertTask(client, ctx, task,
         { weight_pct: newWeight, target_quantity: needsTarget ? round3((planned * newWeight) / 100) : null }, stages,
-        linkedFile ? { name: file.originalname, id: linkedFile.public_id, url: linkedFile.secure_url } : null);
+        linkedFile ? { name: file.originalname, id: linkedFile.public_id, url: linkedFile.secure_url } : null,
+        storedTaskTemplate);
       await insertPlannedResources(client, act.project_id, activityId, created.id, plannedResources);
       if (attachmentFiles(req).length) await saveAttachments(client, attachmentFiles(req), {
         projectId: act.project_id, entityType: 'work_center_task', entityId: created.id, userId, role,
@@ -1062,20 +1322,22 @@ function registerActivityRoutes(app, deps) {
     let progressBefore = null;
     let progressAfter = null;
     let milestoneTitle = null;
-    if (kind && activity.drives_milestone) {
+    if (kind && drivesMilestone(activity)) {
       const m = MILESTONE[kind];
       const milestone = (await db.query(
         `SELECT id, title FROM ${m.table} WHERE id = $1 AND project_id = $2`,
         [activity[`${kind}_milestone_id`], activity.project_id])).rows[0];
       milestoneTitle = milestone?.title || null;
       const activities = (await db.query(
-        `SELECT id, title, drives_milestone, milestone_weight_pct, certified_progress_pct
+        `SELECT id, title, side, baseline_milestone_id, additional_milestone_id,
+                drives_milestone, milestone_weight_pct, certified_progress_pct
          FROM planning_execution WHERE project_id = $1 AND ${m.col} = $2
          ORDER BY id`,
         [activity.project_id, activity[`${kind}_milestone_id`]])).rows;
-      const remainingDrivers = activities.filter((row) =>
+      const normalizedActivities = activities.map((row) => ({ ...row, drives_milestone: drivesMilestone(row) }));
+      const remainingDrivers = normalizedActivities.filter((row) =>
         row.drives_milestone && Number(row.id) !== Number(activity.id));
-      const before = activities.filter((row) => row.drives_milestone);
+      const before = normalizedActivities.filter((row) => row.drives_milestone);
       sourceWeights = before.map((row) => ({
         activity_id: Number(row.id),
         weight_pct: Number(row.milestone_weight_pct),
@@ -1158,7 +1420,7 @@ function registerActivityRoutes(app, deps) {
       const kind = activity.baseline_milestone_id ? 'baseline'
         : activity.additional_milestone_id ? 'additional' : null;
       const milestoneId = kind ? Number(activity[`${kind}_milestone_id`]) : null;
-      if (kind && activity.drives_milestone) {
+      if (kind && drivesMilestone(activity)) {
         await client.query(`SELECT id FROM ${MILESTONE[kind].table} WHERE id = $1 FOR UPDATE`, [milestoneId]);
         await client.query(
           `SELECT id FROM planning_execution
@@ -1207,9 +1469,14 @@ function registerActivityRoutes(app, deps) {
           `UPDATE workspace_work_center
            SET activity_type = COALESCE(activity_type, $2),
                standalone_unit = COALESCE(standalone_unit, $3),
+               report_mode = CASE WHEN report_mode = 'inherit' THEN COALESCE($4, 'system') ELSE report_mode END,
+               report_template_name = CASE WHEN report_mode = 'inherit' THEN $5 ELSE report_template_name END,
+               report_template_id = CASE WHEN report_mode = 'inherit' THEN $6 ELSE report_template_id END,
+               report_template_url = CASE WHEN report_mode = 'inherit' THEN $7 ELSE report_template_url END,
                activity_id = NULL, updated_at = NOW()
-           WHERE activity_id = $1 AND project_id = $4`,
-          [activityId, activity.activity_type, activity.unit, projectId]);
+           WHERE activity_id = $1 AND project_id = $8`,
+          [activityId, activity.activity_type, activity.unit, activity.report_mode,
+           activity.report_template_name, activity.report_template_id, activity.report_template_url, projectId]);
         for (const task of tasks) {
           await client.query(
             `INSERT INTO work_center_task_history
@@ -1230,6 +1497,8 @@ function registerActivityRoutes(app, deps) {
           : activity.linked_file_url?.includes('/image/upload/') ? 'image' : 'raw';
         assets.push({ id: activity.linked_file_id, resourceType });
       }
+      if (activity.report_template_id)
+        assets.push({ id: activity.report_template_id, resourceType: 'raw', preserveIfReferenced: true });
       assets.push(...(await client.query(
         `SELECT file_id AS id, COALESCE(resource_type, 'raw') AS "resourceType"
          FROM card_attachments
@@ -1264,7 +1533,7 @@ function registerActivityRoutes(app, deps) {
         [activityId, projectId]);
       if (!deleted.rows.length) throw new HttpError(409, 'The activity changed before it could be deleted.');
 
-      if (kind && activity.drives_milestone)
+      if (kind && drivesMilestone(activity))
         await syncMilestone(client, kind, milestoneId, { id: req.user.user_id, role: req.user.role });
       await client.query('COMMIT');
 
@@ -1276,6 +1545,9 @@ function registerActivityRoutes(app, deps) {
       } else {
         for (const asset of uniqueAssets) {
           try {
+            if (asset.preserveIfReferenced && (await pool.query(
+              `SELECT 1 FROM workspace_work_center WHERE report_template_id = $1 LIMIT 1`, [asset.id])).rows.length)
+              continue;
             const result = deps.destroyAsset
               ? await deps.destroyAsset(asset.id, asset.resourceType)
               : await deps.cloudinary.uploader.destroy(asset.id, { resource_type: asset.resourceType });
@@ -1452,9 +1724,11 @@ function registerActivityRoutes(app, deps) {
        WHERE project_id = $1 AND entity_type = 'work_center_task' AND entity_id = $2`,
       [projectId, taskId]);
 
-    if (task.drives_milestone && task.baseline_milestone_id)
+    const taskDrivesMilestone = task.side === 'Contractor'
+      && Boolean(task.baseline_milestone_id || task.additional_milestone_id);
+    if (taskDrivesMilestone && task.baseline_milestone_id)
       await syncMilestone(client, 'baseline', task.baseline_milestone_id, { id: userId, role });
-    else if (task.drives_milestone && task.additional_milestone_id)
+    else if (taskDrivesMilestone && task.additional_milestone_id)
       await syncMilestone(client, 'additional', task.additional_milestone_id, { id: userId, role });
 
     await client.query('COMMIT');
@@ -1550,12 +1824,18 @@ async function milestoneCompletionCheck(db, kind, milestoneId) {
   const ms = (await db.query(`SELECT progress_source, override_pct FROM ${m.table} WHERE id = $1`, [milestoneId])).rows[0];
   if (!ms || ms.progress_source !== 'activities') return { ok: true, reasons: [] };
   const activities = (await db.query(
-    `SELECT status, drives_milestone, milestone_weight_pct, certified_progress_pct FROM planning_execution WHERE ${m.col} = $1`, [milestoneId])).rows;
+    `SELECT side, status, baseline_milestone_id, additional_milestone_id,
+            drives_milestone, milestone_weight_pct, certified_progress_pct
+     FROM planning_execution WHERE ${m.col} = $1`, [milestoneId])).rows
+    .map((row) => ({ ...row, drives_milestone: drivesMilestone(row) }));
   const openRework = Number((await db.query(
     `SELECT COUNT(*)::int AS count
      FROM rework_items r
      JOIN planning_execution pe ON pe.id = r.activity_id
-     WHERE pe.${m.col} = $1 AND pe.drives_milestone = TRUE AND r.status <> 'closed'`, [milestoneId])).rows[0]?.count) > 0;
+     WHERE pe.${m.col} = $1
+       AND pe.side = 'Contractor'
+       AND (pe.baseline_milestone_id IS NOT NULL OR pe.additional_milestone_id IS NOT NULL)
+       AND r.status <> 'closed'`, [milestoneId])).rows[0]?.count) > 0;
   const open = (await db.query(`SELECT 1 FROM milestone_breakdown_requests WHERE ${fkCol(kind)} = $1 AND status = 'open'`, [milestoneId])).rows.length > 0;
   return canCompleteMilestone({ activities, breakdownOpen: open, overrideActive: ms.override_pct != null, openRework });
 }
@@ -1878,7 +2158,8 @@ function registerMilestoneRoutes(app, deps) {
       if (!(await isMember(parseInt(ms.project_id, 10), userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       const viewerSide = role === 'TeamMember' ? 'Contractor' : (wcSide(role) || 'Client');
       const acts = (await pool.query(
-        `SELECT id, title, side, status, drives_milestone, milestone_weight_pct, progress_pct, certified_progress_pct, certified_at,
+        `SELECT id, title, side, status, baseline_milestone_id, additional_milestone_id,
+                drives_milestone, milestone_weight_pct, progress_pct, certified_progress_pct, certified_at,
                 (SELECT COUNT(*)::int FROM activity_verifications v WHERE v.activity_id = pe.id AND v.status = 'pending') AS pending_requests
          FROM planning_execution pe WHERE ${m.col} = $1 ORDER BY id`, [ms.id])).rows;
       const breakdown = (await pool.query(
@@ -1886,7 +2167,7 @@ function registerMilestoneRoutes(app, deps) {
       const override = ms.override_pct == null ? null : { value: Number(ms.override_pct), reason: ms.override_reason, set_at: ms.override_at, set_by_role: ms.override_by_role };
       const completion = await milestoneCompletionCheck(pool, kind, ms.id);
       const activities = acts.map((a) => ({
-        id: a.id, title: a.title, side: a.side, status: a.status, drives_milestone: a.drives_milestone,
+        id: a.id, title: a.title, side: a.side, status: a.status, drives_milestone: drivesMilestone(a),
         weight_pct: Number(a.milestone_weight_pct),
         ...visibleProgress(viewerSide, { claimed: a.progress_pct, certified: a.certified_progress_pct, lastVerifiedAt: a.certified_at, pendingRequests: a.pending_requests }),
       }));

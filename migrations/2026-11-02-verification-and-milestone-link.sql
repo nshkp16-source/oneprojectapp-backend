@@ -33,7 +33,9 @@ ALTER TABLE projects
 
 -- 2) Activities: certified progress and completion request ---------------------------------------
 ALTER TABLE planning_execution
-  ADD COLUMN IF NOT EXISTS drives_milestone              BOOLEAN GENERATED ALWAYS AS (side = 'Contractor') STORED,
+  ADD COLUMN IF NOT EXISTS drives_milestone              BOOLEAN GENERATED ALWAYS AS (
+    side = 'Contractor' AND (baseline_milestone_id IS NOT NULL OR additional_milestone_id IS NOT NULL)
+  ) STORED,
   ADD COLUMN IF NOT EXISTS certified_progress_pct        NUMERIC(5,2) NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS certified_at                  TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS completion_requested_at       TIMESTAMPTZ,
