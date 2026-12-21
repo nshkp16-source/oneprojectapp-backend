@@ -118,7 +118,7 @@ test('activity and task edits open their familiar forms and save through update 
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
-  '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
+  '_peActivityReportPreviewItems', '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
   '_peWorkByTaskHtml', '_wcInitReportWizard'];
@@ -147,6 +147,22 @@ test('activity report download appends selected completed PDFs after its generat
     file_name: 'Completed report.pdf', file_url: 'https://files.test/report.pdf'
   }])`, context);
   assert.equal(context.pdfDoc.getPageCount(), 3); // generated summary, appendix cover, completed report
+});
+
+test('activity Preview defaults to the original plan followed by the latest completed task PDF', () => {
+  const context = {
+    _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  const items = vm.runInContext(`_peActivityReportPreviewItems({
+    activity: { planned_pdf: { file_name: 'Original plan.pdf', file_url: 'https://files.test/plan.pdf' } },
+    completed_report_pdfs: [
+      { report_id: 1, report_date: '2026-12-10', file_name: 'Earlier.pdf', file_url: 'https://files.test/earlier.pdf' },
+      { report_id: 2, report_date: '2026-12-15', file_name: 'Latest.pdf', file_url: 'https://files.test/latest.pdf' }
+    ]
+  })`, context);
+  assert.deepEqual([...items].map((item) => item.file_name), ['Original plan.pdf', 'Latest.pdf']);
 });
 
 test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {
@@ -319,7 +335,8 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(customReport, /data-pe-custom-preview="12"/);
   assert.match(customReport, /Report PDF/);
   assert.match(customReport, /data-pe-completed-custom-reports/);
-  assert.match(customReport, /src="https:\/\/files\.test\/completed-foundation\.pdf#toolbar=1&navpanes=0"/);
+  assert.match(customReport, /data-ev-preview[^>]+data-ev-url="https:\/\/files\.test\/completed-foundation\.pdf"/);
+  assert.doesNotMatch(customReport, /<iframe[^>]+completed-foundation\.pdf/);
 
   const client = render({
     viewer_side: 'Client',

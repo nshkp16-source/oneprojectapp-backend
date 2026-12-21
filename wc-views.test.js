@@ -173,7 +173,8 @@ test('custom PDF task Overview embeds submitted reports and omits system-only re
       attachment_url: 'https://files.test/completed.pdf', work_done: 'Foundation poured', progress_pct: 45 },
   ];
   const custom = views().overview(customTask, reports);
-  assert.ok(custom.querySelector('[data-wc-custom-reports] iframe[src^="https://files.test/completed.pdf"]'));
+  assert.ok(custom.querySelector('[data-wc-custom-reports] [data-ev-preview][data-ev-url="https://files.test/completed.pdf"]'));
+  assert.equal(custom.querySelector('[data-wc-custom-reports] iframe'), null);
   assert.match(custom.body.textContent, /Foundation poured/);
   assert.doesNotMatch(custom.body.textContent, /Reported so far/);
 
