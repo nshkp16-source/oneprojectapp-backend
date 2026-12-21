@@ -260,12 +260,12 @@ const dayNumber = (value) => {
   return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000 : null;
 };
 
-/** Delay in whole days, calculated: actual finish (or today, while still open) against the planned end. */
-export function delayDays({ plannedEnd, actualEnd = null, status = 'ongoing', today = new Date() }) {
+/** Delay in whole days, calculated from actual finish or today while work is incomplete and open. */
+export function delayDays({ plannedEnd, actualEnd = null, status = 'ongoing', certifiedProgressPct = 0, today = new Date() }) {
   const planned = dayNumber(plannedEnd);
   if (planned == null) return 0;
   if (actualEnd) return Math.max(0, Math.round(dayNumber(actualEnd) - planned));
-  if (status === 'closed') return 0;   // 'completed' is only claimed, so the delay keeps counting until it is certified
+  if (Number(certifiedProgressPct) >= 100 || status === 'closed') return 0;
   const t = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) / 86400000;
   return Math.max(0, Math.round(t - planned));
 }

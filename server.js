@@ -30,6 +30,7 @@ import { escapeEmailHtml, registerSupportContactRoute } from './supportContactRo
 import { createR2Storage, destroyStoredAsset, makeR2AssetId, normalizeR2SignedUrls, parseR2AssetId, parseR2Reference } from './r2Storage.js';
 import { uploadStoredFile } from './fileStorage.js';
 import { resolveStoredFileResponses } from './storageResponse.js';
+import { REPORT_TEMPLATE_MAX_BYTES, reportTemplateMimeType } from './reportTemplateFiles.js';
 
 const { v4: uuidv4 } = pkg;
 const app = express();
@@ -9260,6 +9261,7 @@ app.get('/api/planning-execution', authenticateToken, async (req, res) => {
         plannedEnd: planned_end,
         actualEnd: actual_finish,
         status: activity.status,
+        certifiedProgressPct: activity.certified_progress_pct,
       });
       return activity;
     });
@@ -9546,6 +9548,7 @@ app.post('/api/work-center', authenticateToken,
     const priority = String(b.priority || 'normal');
     const reportMode = String(b.report_mode || 'system');
     const reportTemplate = req.files?.report_template?.[0] || null;
+    const reportTemplateMime = reportTemplate ? reportTemplateMimeType(reportTemplate) : null;
     if (!projectId) return res.status(400).json({ error: 'projectId is required.' });
     if (!title) return res.status(400).json({ error: 'title is required.' });
     if (!startDate || !endDate || endDate < startDate)
@@ -9564,12 +9567,12 @@ app.post('/api/work-center', authenticateToken,
       return res.status(400).json({ error: 'priority must be low, normal, or high.' });
     if (!['system', 'pdf'].includes(reportMode))
       return res.status(400).json({ error: 'Choose a valid report format for a standalone task.' });
-    if (reportTemplate && (reportMode !== 'pdf' || !/\.pdf$/i.test(reportTemplate.originalname || '')
-      || reportTemplate.buffer?.subarray(0, 5).toString() !== '%PDF-'
-      || reportTemplate.size > 10 * 1024 * 1024))
-      return res.status(400).json({ error: 'The task report template must be a valid PDF of 10 MB or smaller.' });
+    if (reportTemplate && !reportTemplateMime)
+      return res.status(400).json({ error: `The task report template must be a valid PDF, Word, Excel, PowerPoint or OpenDocument file no larger than ${REPORT_TEMPLATE_MAX_BYTES / (1024 * 1024)} MB.` });
+    if (reportTemplate && reportMode !== 'pdf')
+      return res.status(400).json({ error: 'Remove the task template or select PDF reporting.' });
     if (reportMode === 'pdf' && !reportTemplate)
-      return res.status(400).json({ error: 'Upload a PDF report template or select the system report.' });
+      return res.status(400).json({ error: 'Upload a supported report template or select the system report.' });
 
     const planned = b.planned_quantity === '' || b.planned_quantity == null ? null : Number(b.planned_quantity);
     const unit = String(b.unit || '').trim() || null;
@@ -9649,7 +9652,7 @@ app.post('/api/work-center', authenticateToken,
       ];
       if (reportTemplate) {
         uploadedReportTemplate = await scheduleCloudinaryUpload(reportTemplate.buffer, reportTemplate.originalname,
-          'work_center/report-templates', 'application/pdf');
+          'work_center/report-templates', reportTemplateMime);
         uploadedAttachmentIds.push({ id: uploadedReportTemplate.public_id, resourceType: uploadedReportTemplate.resource_type || 'raw' });
         task = (await client.query(
           `UPDATE workspace_work_center
@@ -9736,16 +9739,15 @@ app.put('/api/work-center/:taskId', authenticateToken,
     } = req.body;
     const reportMode = req.body.report_mode == null ? null : String(req.body.report_mode);
     const reportTemplate = req.files?.report_template?.[0] || null;
+    const reportTemplateMime = reportTemplate ? reportTemplateMimeType(reportTemplate) : null;
     const validReportModes = taskCheck.rows[0].activity_id == null
       ? ['system', 'pdf'] : ['inherit', 'system', 'pdf'];
     if (reportMode != null && !validReportModes.includes(reportMode))
       return res.status(400).json({ error: 'Choose a valid report format for this task.' });
-    if (reportTemplate && (reportMode !== 'pdf' || !/\.pdf$/i.test(reportTemplate.originalname || '')
-      || reportTemplate.buffer?.subarray(0, 5).toString() !== '%PDF-'
-      || reportTemplate.size > 10 * 1024 * 1024))
-      return res.status(400).json({ error: 'The task report template must be a valid PDF of 10 MB or smaller.' });
+    if (reportTemplate && !reportTemplateMime)
+      return res.status(400).json({ error: `The task report template must be a valid PDF, Word, Excel, PowerPoint or OpenDocument file no larger than ${REPORT_TEMPLATE_MAX_BYTES / (1024 * 1024)} MB.` });
     if (reportMode === 'pdf' && !reportTemplate && !taskCheck.rows[0].report_template_id)
-      return res.status(400).json({ error: 'Upload a PDF report template or select another report format.' });
+      return res.status(400).json({ error: 'Upload a supported report template or select another report format.' });
     if (reportTemplate && reportMode !== 'pdf')
       return res.status(400).json({ error: 'Remove the task template or select PDF reporting.' });
 
@@ -9817,7 +9819,7 @@ app.put('/api/work-center/:taskId', authenticateToken,
       } else if (reportTemplate) {
         replacedTemplateId = taskCheck.rows[0].report_template_id || null;
         const uploaded = await uploads.upload(reportTemplate.buffer, reportTemplate.originalname,
-          'work_center/report-templates', 'application/pdf');
+          'work_center/report-templates', reportTemplateMime);
         push('report_template_name', reportTemplate.originalname);
         push('report_template_id', uploaded.public_id);
         push('report_template_url', uploaded.secure_url);

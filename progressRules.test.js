@@ -167,6 +167,8 @@ test('delay is calculated from planned and actual dates', () => {
   assert.equal(R.delayDays({ plannedEnd: '2026-02-01', actualEnd: '2026-01-28' }), 0);
   assert.equal(R.delayDays({ plannedEnd: '2026-02-01', status: 'ongoing', today: new Date(2026, 1, 4) }), 3);
   assert.equal(R.delayDays({ plannedEnd: '2026-02-01', status: 'completed', today: new Date(2026, 1, 4) }), 3);   // claimed only, still counting
+  assert.equal(R.delayDays({ plannedEnd: '2026-02-01', status: 'completed', certifiedProgressPct: 100, today: new Date(2026, 1, 4) }), 0);
+  assert.equal(R.delayDays({ plannedEnd: '2026-02-01', actualEnd: '2026-02-06', certifiedProgressPct: 100 }), 5);
   assert.equal(R.delayDays({ plannedEnd: '2026-02-01', status: 'closed', today: new Date(2026, 1, 4) }), 0);
   assert.equal(R.delayDays({ plannedEnd: null }), 0);
 });

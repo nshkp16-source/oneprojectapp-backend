@@ -6,6 +6,7 @@ import {
 } from './progressRules.js';
 import { createCloudinaryUploadTracker } from './cloudinaryUploadTracker.js';
 import { buildActivityReport, shapeReportForViewer } from './activityReport.js';
+import { REPORT_TEMPLATE_MAX_BYTES, reportTemplateMimeType } from './reportTemplateFiles.js';
 
 const activity = (function () {
 // Routes for activities and their tasks: create an activity together with its tasks, add a task later
@@ -32,19 +33,18 @@ const dateOnly = (v) => {
   return String(v || '').slice(0, 10);
 };
 const round3 = (x) => Math.round((Number(x) + Number.EPSILON) * 1000) / 1000;
-const REPORT_TEMPLATE_MAX_BYTES = 10 * 1024 * 1024;
-
 function reportMode(value, fallback = 'system') {
   const mode = String(value || fallback);
   if (!['inherit', 'system', 'pdf'].includes(mode)) throw new HttpError(400, 'Choose a valid report format.');
   return mode;
 }
 
-function requirePdf(file, label) {
+function requireReportTemplate(file, label) {
   if (!file) throw new HttpError(400, `${label} is required when PDF reporting is selected.`);
-  if (file.size > REPORT_TEMPLATE_MAX_BYTES) throw new HttpError(400, `${label} must be 10 MB or smaller.`);
-  if (!/\.pdf$/i.test(file.originalname || '') || file.buffer?.subarray(0, 5).toString() !== '%PDF-')
-    throw new HttpError(400, `${label} must be a valid PDF file.`);
+  const mimeType = reportTemplateMimeType(file);
+  if (!mimeType) throw new HttpError(400,
+    `${label} must be a valid PDF, Word, Excel, PowerPoint or OpenDocument file no larger than ${REPORT_TEMPLATE_MAX_BYTES / (1024 * 1024)} MB.`);
+  return mimeType;
 }
 
 const DEFAULT_TYPE = { Contractor: 'quantity', Consultant: 'count', Client: 'stages' };
@@ -136,7 +136,8 @@ async function syncActivityPlannedResources(db, projectId, activityId, rows) {
 async function syncMilestone(client, kind, milestoneId, actor = null) {
   const m = MILESTONE[kind];
   const ms = (await client.query(
-    `SELECT id, project_id, quantity, override_pct FROM ${m.table} WHERE id = $1 FOR UPDATE`, [milestoneId])).rows[0];
+    `SELECT id, project_id, quantity, progress_source, activity_status, completed_at, override_pct
+     FROM ${m.table} WHERE id = $1 FOR UPDATE`, [milestoneId])).rows[0];
   if (!ms) return null;
 
   const acts = (await client.query(
@@ -177,12 +178,40 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
   const derived = milestoneDerivedProgress(acts);
   const effective = effectiveMilestoneProgress({ derived, override: ms.override_pct, breakdownOpen: !!open });
   const executed = Number(ms.quantity) > 0 ? round3((effective / 100) * Number(ms.quantity)) : null;
+  const openRework = (await client.query(
+    `SELECT 1
+     FROM rework_items r
+     JOIN planning_execution pe ON pe.id = r.activity_id
+     WHERE pe.${m.col} = $1
+       AND pe.side = 'Contractor'
+       AND (pe.baseline_milestone_id IS NOT NULL OR pe.additional_milestone_id IS NOT NULL)
+       AND r.status <> 'closed'
+     LIMIT 1`, [milestoneId])).rows.length > 0;
+  const completion = ms.progress_source === 'activities'
+    ? canCompleteMilestone({ activities: acts, breakdownOpen: !!open, overrideActive: ms.override_pct != null, openRework })
+    : { ok: false };
+  const shouldComplete = completion.ok && effective >= 100;
+  const shouldReopen = ms.progress_source === 'activities'
+    && ms.activity_status === 'completed' && !shouldComplete;
+  const activityStatus = shouldComplete ? 'completed'
+    : shouldReopen ? (effective > 0 ? 'in_progress' : 'planned')
+      : effective > 0 && ms.activity_status !== 'completed' ? 'in_progress' : ms.activity_status;
 
   await client.query(
     `UPDATE ${m.table}
      SET derived_progress_pct = $2, progress_pct = $3, executed = COALESCE($4, executed), updated_at = NOW(),
-         activity_status = CASE WHEN activity_status = 'completed' THEN activity_status WHEN $3::numeric > 0 THEN 'in_progress' ELSE activity_status END
-     WHERE id = $1`, [milestoneId, derived, effective, executed]);
+         activity_status = $5,
+         completed_at = CASE WHEN $5 = 'completed' THEN COALESCE(completed_at, NOW())
+                             WHEN $6 THEN NULL ELSE completed_at END
+     WHERE id = $1`, [milestoneId, derived, effective, executed, activityStatus, shouldReopen]);
+
+  if (shouldComplete) {
+    const requestCol = kind === 'baseline' ? 'baseline_milestone_id' : 'additional_milestone_id';
+    await client.query(
+      `UPDATE milestone_progress_requests
+       SET status = 'fulfilled', fulfilled_at = NOW()
+       WHERE ${requestCol} = $1 AND status = 'open'`, [milestoneId]);
+  }
 
   await client.query(
     `INSERT INTO milestone_activity_progress
@@ -204,7 +233,7 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
        };
      }))]);
 
-  return { derived, progress_pct: effective, executed, breakdown_open: !!open };
+  return { derived, progress_pct: effective, executed, activity_status: activityStatus, breakdown_open: !!open };
 }
 
 // ── shared pieces ────────────────────────────────────────────────────────────
@@ -273,7 +302,7 @@ async function insertTask(client, ctx, task, share, stages, file = null, reportT
     throw new HttpError(400, 'priority must be low, normal, or high.');
   const taskReportMode = reportMode(task.report_mode, 'inherit');
   if (taskReportMode === 'pdf' && !reportTemplate)
-    throw new HttpError(400, `Task "${task.title}" needs a PDF report template.`);
+    throw new HttpError(400, `Task "${task.title}" needs a report template.`);
   if (taskReportMode !== 'pdf' && reportTemplate)
     throw new HttpError(400, `Task "${task.title}" has a template but is not set to PDF reporting.`);
 
@@ -464,6 +493,7 @@ function registerActivityRoutes(app, deps) {
         plannedEnd: dateOnly(activity.end_date),
         actualEnd: dateOnly(activity.actual_end),
         status: activity.status,
+        certifiedProgressPct: activity.certified_progress_pct,
       });
 
       let viewerSide = wcSide(role);
@@ -944,15 +974,16 @@ function registerActivityRoutes(app, deps) {
       if (!['system', 'pdf'].includes(requestedReportMode))
         throw new HttpError(400, 'Choose either the system report or PDF reporting for this activity.');
       const newReportTemplate = req.files?.report_template?.[0] || null;
-      if (newReportTemplate) requirePdf(newReportTemplate, 'The activity report template');
+      const newReportTemplateMime = newReportTemplate
+        ? requireReportTemplate(newReportTemplate, 'The activity report template') : null;
       if (requestedReportMode === 'pdf' && !newReportTemplate && !activity.report_template_id)
-        throw new HttpError(400, 'Upload a PDF report template or select the system report.');
+        throw new HttpError(400, 'Upload a supported report template or select the system report.');
       if (requestedReportMode !== 'pdf' && newReportTemplate)
         throw new HttpError(400, 'Remove the activity template or select PDF reporting.');
       let storedReportTemplate = null;
       if (newReportTemplate) {
         const up = await uploads.upload(newReportTemplate.buffer, newReportTemplate.originalname,
-          'planning_execution/report-templates', 'application/pdf');
+          'planning_execution/report-templates', newReportTemplateMime);
         storedReportTemplate = { name: newReportTemplate.originalname, id: up.public_id, url: up.secure_url };
       }
       const updated = (await client.query(`
@@ -1000,10 +1031,10 @@ function registerActivityRoutes(app, deps) {
               ? await deps.cloudinary.uploader.destroy(replacedTemplateId, { resource_type: 'raw' })
               : null;
           if (!['ok', 'not found'].includes(result?.result))
-            cleanupWarning = 'The previous PDF template could not be removed from file storage.';
+            cleanupWarning = 'The previous report template could not be removed from file storage.';
         } catch (cleanupError) {
           console.error('Activity report template cleanup failed:', cleanupError);
-          cleanupWarning = 'The previous PDF template could not be removed from file storage.';
+          cleanupWarning = 'The previous report template could not be removed from file storage.';
         }
       }
       return res.json({ success: true, activity: updated, cleanup_warning: cleanupWarning });
@@ -1051,7 +1082,9 @@ function registerActivityRoutes(app, deps) {
       if (!['system', 'pdf'].includes(activityReportMode))
         throw new HttpError(400, 'Choose either the system report or PDF reporting for this activity.');
       const activityTemplate = req.files?.report_template?.[0] || null;
-      if (activityReportMode === 'pdf') requirePdf(activityTemplate, 'The activity report template');
+      let activityTemplateMime = null;
+      if (activityReportMode === 'pdf')
+        activityTemplateMime = requireReportTemplate(activityTemplate, 'The activity report template');
       else if (activityTemplate) throw new HttpError(400, 'Remove the activity template or select PDF reporting.');
       const taskTemplateFiles = req.files?.task_report_templates || [];
       const shares = resolveTaskShares(type, planned, taskInputs);
@@ -1072,7 +1105,7 @@ function registerActivityRoutes(app, deps) {
       let storedActivityTemplate = null;
       if (activityTemplate) {
         const up = await uploads.upload(activityTemplate.buffer, activityTemplate.originalname,
-          'planning_execution/report-templates', 'application/pdf');
+          'planning_execution/report-templates', activityTemplateMime);
         storedActivityTemplate = { name: activityTemplate.originalname, id: up.public_id, url: up.secure_url };
       }
 
@@ -1158,12 +1191,14 @@ function registerActivityRoutes(app, deps) {
         const templateIndex = taskInput.report_template_index == null || taskInput.report_template_index === ''
           ? null : Number(taskInput.report_template_index);
         const templateFile = templateIndex == null ? null : taskTemplateFiles[templateIndex];
-        if (taskMode === 'pdf') requirePdf(templateFile, `Task "${taskInput.title}" report template`);
+        let templateMime = null;
+        if (taskMode === 'pdf')
+          templateMime = requireReportTemplate(templateFile, `Task "${taskInput.title}" report template`);
         else if (templateFile) throw new HttpError(400, `Task "${taskInput.title}" has a template but is not set to PDF reporting.`);
         let storedTaskTemplate = null;
         if (templateFile) {
           const up = await uploads.upload(templateFile.buffer, templateFile.originalname,
-            'planning_execution/report-templates', 'application/pdf');
+            'planning_execution/report-templates', templateMime);
           storedTaskTemplate = { name: templateFile.originalname, id: up.public_id, url: up.secure_url };
         }
         tasks.push(await insertTask(client, ctx, taskInput, shares[i], stageSets[i], null, storedTaskTemplate));
@@ -1270,12 +1305,14 @@ function registerActivityRoutes(app, deps) {
                     start_date: dateOnly(act.start_date), end_date: dateOnly(act.end_date) };
       const taskReportMode = reportMode(task.report_mode, 'inherit');
       const reportTemplate = req.files?.report_template?.[0] || null;
-      if (taskReportMode === 'pdf') requirePdf(reportTemplate, 'The task report template');
+      let reportTemplateMime = null;
+      if (taskReportMode === 'pdf')
+        reportTemplateMime = requireReportTemplate(reportTemplate, 'The task report template');
       else if (reportTemplate) throw new HttpError(400, 'Remove the task template or select PDF reporting.');
       let storedTaskTemplate = null;
       if (reportTemplate) {
         const up = await uploads.upload(reportTemplate.buffer, reportTemplate.originalname,
-          'planning_execution/report-templates', 'application/pdf');
+          'planning_execution/report-templates', reportTemplateMime);
         storedTaskTemplate = { name: reportTemplate.originalname, id: up.public_id, url: up.secure_url };
       }
       const created = await insertTask(client, ctx, task,

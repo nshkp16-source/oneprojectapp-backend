@@ -82,6 +82,8 @@ test('opens with a milestone list, a default type per side, and one task at 100%
 test('activity wizard validates each step and preserves values while moving back and forward', async () => {
   const s = setup(); await s.open();
   assert.equal(s.$('pe2-step-status').textContent, 'Step 1 of 3');
+  assert.equal(s.$('pe2-measure-type').hasAttribute('data-pe2-off'), true);
+  assert.equal(s.$('pe2-donewhen-box').hasAttribute('data-pe2-off'), true);
   s.click(s.$('pe2-next'));
   assert.match(s.log.alerts.at(-1), /title is required/);
   assert.equal(s.state().page, 1);
@@ -91,7 +93,9 @@ test('activity wizard validates each step and preserves values while moving back
   s.click(s.$('pe2-next'));
   assert.equal(s.state().page, 2);
   assert.equal(s.$('pe2-step-status').textContent, 'Step 2 of 3');
+  assert.equal(s.$('pe2-measure-type').hasAttribute('data-pe2-off'), false);
   assert.equal(s.$('pe2-measure').hasAttribute('data-pe2-off'), false);
+  assert.equal(s.$('pe2-donewhen-box').hasAttribute('data-pe2-off'), false);
   assert.equal(s.$('pe2-step-tasks').hasAttribute('data-pe2-off'), true);
   s.click(s.$('pe2-next'));
   assert.match(s.log.alerts.at(-1), /planned amount/);
@@ -112,6 +116,7 @@ test('PDF activity format uses two steps and requires its activity document befo
   const s = setup(); await s.open();
   s.set('pe2-report-mode', 'pdf', 'change');
   assert.equal(s.$('pe2-step-status').textContent, 'Step 1 of 2');
+  assert.equal(s.$('pe2-measure-type').hasAttribute('data-pe2-off'), false);
   s.set('pe2-title', 'Custom activity');
   s.set('pe2-start', '2026-03-01');
   s.set('pe2-end', '2026-04-30');
@@ -228,12 +233,14 @@ test('submit builds the request, asks to confirm replacing typed progress, and r
   assert.equal(vm.runInContext("recordsCache['work-center']", s.ctx), undefined);
 });
 
-test('activity and task PDF report templates are included in create payload with inheritance overrides', async () => {
+test('activity and task office templates are included in create payload while the activity document stays PDF', async () => {
   const s = setup(); await s.open(); s.fill();
   s.d.querySelector('[data-task-title="0"]').value = 'Pour foundation';
   s.d.querySelector('[data-task-title="0"]').dispatchEvent(new s.w.Event('input', { bubbles: true }));
   s.check(s.d.querySelector('[data-task="0"][data-member="101"]'));
-  const activityFile = new s.w.File(['%PDF-1.7'], 'activity-template.pdf', { type: 'application/pdf' });
+  const activityFile = new s.w.File(['docx'], 'activity-template.docx', {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
   Object.defineProperty(s.$('pe2-report-template'), 'files', { value: [activityFile], configurable: true });
   s.$('pe2-report-template').dispatchEvent(new s.w.Event('change', { bubbles: true }));
   s.state().documentFile = new s.w.File(['%PDF-1.7'], 'activity-document.pdf', { type: 'application/pdf' });
@@ -241,7 +248,9 @@ test('activity and task PDF report templates are included in create payload with
   const taskMode = s.d.querySelector('[data-task-report-mode="0"]');
   taskMode.value = 'pdf';
   taskMode.dispatchEvent(new s.w.Event('change', { bubbles: true }));
-  const taskFile = new s.w.File(['%PDF-1.7'], 'task-template.pdf', { type: 'application/pdf' });
+  const taskFile = new s.w.File(['xlsx'], 'task-template.xlsx', {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
   const taskFileInput = s.d.querySelector('[data-task-report-template="0"]');
   Object.defineProperty(taskFileInput, 'files', { value: [taskFile], configurable: true });
   taskFileInput.dispatchEvent(new s.w.Event('change', { bubbles: true }));
@@ -249,8 +258,8 @@ test('activity and task PDF report templates are included in create payload with
   const body = vm.runInContext('_pe2Payload(false)', s.ctx);
   assert.equal(body.get('report_mode'), 'pdf');
   assert.equal(body.get('linked_file').name, 'activity-document.pdf');
-  assert.equal(body.get('report_template').name, 'activity-template.pdf');
-  assert.equal(body.getAll('task_report_templates')[0].name, 'task-template.pdf');
+  assert.equal(body.get('report_template').name, 'activity-template.docx');
+  assert.equal(body.getAll('task_report_templates')[0].name, 'task-template.xlsx');
   const tasks = JSON.parse(body.get('tasks'));
   assert.equal(tasks[0].report_mode, 'pdf');
   assert.equal(tasks[0].report_template_index, 0);

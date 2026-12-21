@@ -67,13 +67,13 @@ The support form sends messages through the existing SendGrid transporter at `PO
 4. `workCenterRoutes.js` supports the task-question workflow: only the same-side leader can ask an assigned member, only that member can answer, and the leader resolves answered queries.
 5. Delete guards: an activity with tasks or verification history, and a task with approved reports, answer 409 with a clear message instead of a database error.
 6. `POST /api/report-progress` and `POST /api/report-additional-progress` now check `canEditSchedule` (they had no role check) and refuse typed entry on a milestone that takes its progress from activities.
-7. `POST /api/complete-milestone` also runs the new completion check for derived milestones.
+7. Derived milestones automatically complete once every linked contractor activity is fully certified and no breakdown, temporary override, or open rework blocks completion. Adding or reopening driving work reopens the milestone. `POST /api/complete-milestone` retains the same completion check.
 8. `recalculateScheduleProgress` skips derived milestones and ignores superseded typed entries.
 9. The three average-based activity progress queries now use the weighted progress when the activity has tasks, and the latest entry otherwise.
 10. The simple activity list returns the new columns.
 11. The execution-log route and the activity update route answer 409 (not 500) when a database rule refuses, for example closing a contractor activity that the consultant has not certified.
 12. Workflow notifications resolve to their activity, task, verification, or milestone destination after project-membership and entity access checks.
-13. Execution-entry delay values are calculated from the activity's planned end and actual finish (or the current date while open); submitted delay values are ignored.
+13. Execution-entry delay values are calculated from the activity's planned end and actual finish (or the current date while open); a fully certified activity without an actual-finish date stops accruing delay. Submitted delay values are ignored.
 14. Pending verification requests past their response date notify consultant leaders and pending inspectors once per day.
 
 ## Changes in the latest revision

@@ -55,7 +55,7 @@ after(async () => { server.close(); await pool.end(); });
 
 
 let act, task;
-const ms = async (id = 1) => (await q(`SELECT progress_source, progress_pct, derived_progress_pct, override_pct FROM milestones WHERE id=$1`, [id]))[0];
+const ms = async (id = 1) => (await q(`SELECT progress_source, progress_pct, derived_progress_pct, override_pct, activity_status, completed_at FROM milestones WHERE id=$1`, [id]))[0];
 
 test('fixture: one linked activity, fully reported and verified, so the milestone is derived at 100%', async () => {
   assert.equal((await call('POST', '/api/milestones/baseline/2/progress-request', cons, {})).status, 403);
@@ -66,6 +66,8 @@ test('fixture: one linked activity, fully reported and verified, so the mileston
   const v = await call('POST', `/api/activities/${act.id}/verifications`, leader, {});
   assert.equal((await call('PUT', `/api/verifications/${v.body.verification.id}/decide`, cons, { certification_note: 'Checked on site.', status: 'verified' })).status, 200);
   const x = await ms(); assert.equal(x.progress_source, 'activities'); assert.equal(Number(x.progress_pct), 100);
+  assert.equal(x.activity_status, 'completed');
+  assert.ok(x.completed_at);
 });
 
 test('progress detail: contractor and consultant see claimed and certified, the client only certified', async () => {
@@ -184,4 +186,15 @@ test('project milestone list for the activity form: both kinds, typed and comple
   assert.equal(byTitle['Extra works'].kind, 'additional');
   assert.equal(byTitle['Extra works'].typed_progress, true);
   assert.equal((await call('GET', '/api/project-milestones', leader)).status, 400);
+});
+
+test('adding a driving activity reopens an automatically completed milestone', async () => {
+  const r = await call('POST', '/api/planning-execution/create-with-tasks', leader, {
+    ...common, title: 'Reopened work', activity_type: 'quantity', planned_quantity: 100, unit: 'm3',
+    baseline_milestone_id: 1, tasks: [{ title: 'Follow-up', assigned_members: [{ id: 101 }] }],
+  });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const milestone = await ms();
+  assert.equal(milestone.activity_status, 'in_progress');
+  assert.equal(milestone.completed_at, null);
 });

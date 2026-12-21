@@ -232,6 +232,7 @@ async function recomputeActivity(client, activityId, { dates = [], actor = null 
       plannedEnd: DATE(act.end_date),
       actualEnd: DATE(act.actual_end),
       status: act.status,
+      certifiedProgressPct: act.certified_progress_pct,
     });
     await client.query(`
       INSERT INTO planning_execution_tracking
@@ -1159,6 +1160,7 @@ function registerReportRoutes(app, deps) {
                to_char(pe.actual_end, 'YYYY-MM-DD') AS actual_end,
                pe.planned_quantity, pe.unit,
                pe.progress_pct AS activity_progress_pct,
+               pe.certified_progress_pct,
                w.title AS task_title,
                w.weight_pct AS task_weight_pct,
                w.target_quantity AS task_target_quantity,
@@ -1187,6 +1189,7 @@ function registerReportRoutes(app, deps) {
           plannedEnd: row.end_date,
           actualEnd: row.actual_end,
           status: row.delay_status,
+          certifiedProgressPct: row.certified_progress_pct,
         }),
       }));
       const headers = [
