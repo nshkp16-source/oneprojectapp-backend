@@ -79,6 +79,54 @@ test('opens with a milestone list, a default type per side, and one task at 100%
   const k = setup('ClientPM'); await k.open(); assert.equal(k.$('pe2-type').value, 'stages');
 });
 
+test('activity wizard validates each step and preserves values while moving back and forward', async () => {
+  const s = setup(); await s.open();
+  assert.equal(s.$('pe2-step-status').textContent, 'Step 1 of 3');
+  s.click(s.$('pe2-next'));
+  assert.match(s.log.alerts.at(-1), /title is required/);
+  assert.equal(s.state().page, 1);
+  s.set('pe2-title', 'Excavation');
+  s.set('pe2-start', '2026-03-01');
+  s.set('pe2-end', '2026-04-30');
+  s.click(s.$('pe2-next'));
+  assert.equal(s.state().page, 2);
+  assert.equal(s.$('pe2-step-status').textContent, 'Step 2 of 3');
+  assert.equal(s.$('pe2-measure').hasAttribute('data-pe2-off'), false);
+  assert.equal(s.$('pe2-step-tasks').hasAttribute('data-pe2-off'), true);
+  s.click(s.$('pe2-next'));
+  assert.match(s.log.alerts.at(-1), /planned amount/);
+  assert.equal(s.state().page, 2);
+  s.set('pe2-qty', '400');
+  s.set('pe2-unit', 'm3', 'change');
+  s.click(s.$('pe2-next'));
+  assert.equal(s.state().page, 3);
+  assert.equal(s.$('pe2-step-status').textContent, 'Step 3 of 3');
+  assert.equal(s.$('pe2-step-tasks').hasAttribute('data-pe2-off'), false);
+  assert.equal(s.$('pe2-title').value, 'Excavation');
+  s.click(s.$('pe2-back'));
+  assert.equal(s.state().page, 2);
+  assert.equal(s.$('pe2-qty').value, '400');
+});
+
+test('PDF activity format uses two steps and requires its activity document before continuing', async () => {
+  const s = setup(); await s.open();
+  s.set('pe2-report-mode', 'pdf', 'change');
+  assert.equal(s.$('pe2-step-status').textContent, 'Step 1 of 2');
+  s.set('pe2-title', 'Custom activity');
+  s.set('pe2-start', '2026-03-01');
+  s.set('pe2-end', '2026-04-30');
+  s.set('pe2-qty', '400');
+  s.set('pe2-unit', 'm3', 'change');
+  s.click(s.$('pe2-next'));
+  assert.match(s.log.alerts.at(-1), /activity document/);
+  assert.equal(s.state().page, 1);
+  s.state().documentFile = new s.w.File(['%PDF-1.7'], 'activity.pdf', { type: 'application/pdf' });
+  s.click(s.$('pe2-next'));
+  assert.equal(s.state().page, 2);
+  assert.equal(s.$('pe2-step-status').textContent, 'Step 2 of 2');
+  assert.equal(s.$('pe2-title').value, 'Custom activity');
+});
+
 test('adding tasks splits weights equally and shows targets from the planned amount', async () => {
   const s = setup(); await s.open(); s.fill();
   s.click(s.$('pe2-add-task'));
@@ -188,6 +236,7 @@ test('activity and task PDF report templates are included in create payload with
   const activityFile = new s.w.File(['%PDF-1.7'], 'activity-template.pdf', { type: 'application/pdf' });
   Object.defineProperty(s.$('pe2-report-template'), 'files', { value: [activityFile], configurable: true });
   s.$('pe2-report-template').dispatchEvent(new s.w.Event('change', { bubbles: true }));
+  s.state().documentFile = new s.w.File(['%PDF-1.7'], 'activity-document.pdf', { type: 'application/pdf' });
   s.set('pe2-report-mode', 'pdf', 'change');
   const taskMode = s.d.querySelector('[data-task-report-mode="0"]');
   taskMode.value = 'pdf';
@@ -199,6 +248,7 @@ test('activity and task PDF report templates are included in create payload with
   assert.equal(vm.runInContext('_pe2Problem()', s.ctx), null);
   const body = vm.runInContext('_pe2Payload(false)', s.ctx);
   assert.equal(body.get('report_mode'), 'pdf');
+  assert.equal(body.get('linked_file').name, 'activity-document.pdf');
   assert.equal(body.get('report_template').name, 'activity-template.pdf');
   assert.equal(body.getAll('task_report_templates')[0].name, 'task-template.pdf');
   const tasks = JSON.parse(body.get('tasks'));
