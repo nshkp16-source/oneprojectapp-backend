@@ -23,6 +23,7 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /data-pe-report-files/);
   assert.match(dashboard, /data-activity-package-preview/);
   assert.match(dashboard, /ensureActivityReport/);
+  assert.match(dashboard, /Activity progress report \(always included\)/);
   assert.match(dashboard, /Latest report per task/);
   assert.match(dashboard, /Let me choose/);
   assert.match(dashboard, /Select completed PDFs to append after the generated task summary/);
@@ -76,8 +77,8 @@ test('activity Overview groups task report files by task and keeps attachment na
   assert.match(markup, /Task 2: Reinforcement/);
   assert.match(markup, /formwork-first\.pdf/);
   assert.match(markup, /formwork-latest\.pdf/);
-  assert.match(markup, /data-pe-tab="attachments"/);
-  assert.match(markup, /data-pe-attachment-upload/);
+  assert.doesNotMatch(markup, /data-pe-tab="attachments"|data-pe-attachment-upload/);
+  assert.doesNotMatch(markup, /Add custom report|data-pe-custom-report-form/);
   assert.doesNotMatch(markup, /data-pe-files-fold/);
   assert.doesNotMatch(markup, /<strong[^>]*>[^<]*formwork-first\.pdf/);
 });
@@ -250,7 +251,7 @@ test('activity download defaults to the plan and the latest report for each task
       { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork annex.pdf', file_url: 'https://files.test/new-annex.pdf' },
       { report_id: 3, task_id: 2, report_date: '2026-12-10', file_name: 'Reinforcement.pdf', file_url: 'https://files.test/reinforcement.pdf' }
     ],
-    customReports: [], otherFiles: [], onPreview: async () => {}
+    otherFiles: [], onPreview: async () => {}
   })`, context);
   listeners['[data-activity-package-download]']();
   const choice = await pending;
@@ -326,6 +327,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.doesNotMatch(linked, /data-pe-tab="preview"/);
   assert.doesNotMatch(linked, /More figures/);
   assert.doesNotMatch(linked, /data-pe-files-fold/);
+  assert.doesNotMatch(linked, /data-pe-tab="attachments"/);
   assert.match(linked, /class="detail-tab"/);
   assert.doesNotMatch(linked, /rc-btn--approve/);
   assert.doesNotMatch(linked, /Activity dates|Created by|>Title</);
@@ -390,9 +392,7 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
     ...linkedCard, viewer_side: 'Contractor', can_edit_activity: true,
     attachments: [{ id: 5, file_name: 'foundation.dwg', file_url: 'https://files.test/foundation.dwg' }],
   }, 'ContractorPM');
-  assert.match(withAttachments, /foundation\.dwg/);
-  assert.match(withAttachments, /data-pe-attachment-upload/);
-  assert.match(withAttachments, /data-pe-attachment-delete="5"/);
+  assert.doesNotMatch(withAttachments, /data-pe-tab="attachments"|foundation\.dwg|data-pe-attachment-upload/);
 
   const standalone = render({
     viewer_side: 'Contractor',
@@ -428,12 +428,10 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
       file_url: 'https://files.test/foundation-report.pdf',
     }],
   }, 'ContractorPM');
-  assert.match(customReport, /Custom report/);
-  assert.match(customReport, /Add custom report/);
-  assert.match(customReport, /data-pe-custom-delete="12"/);
-  assert.match(source, /data-activity-include-custom/);
+  assert.doesNotMatch(customReport, /Custom report|Add custom report|data-pe-custom-delete="12"/);
+  assert.doesNotMatch(source, /data-activity-include-custom/);
   assert.match(customReport, /data-ev-preview[^>]+data-ev-url="https:\/\/files\.test\/completed-foundation\.pdf"/);
-  assert.match(customReport, /data-ev-preview[^>]+data-ev-url="https:\/\/files\.test\/foundation-report\.pdf"/);
+  assert.doesNotMatch(customReport, /data-ev-preview[^>]+data-ev-url="https:\/\/files\.test\/foundation-report\.pdf"/);
   assert.doesNotMatch(customReport, /data-pe-preview-report|<iframe[^>]+completed-foundation\.pdf/);
 
   const client = render({
