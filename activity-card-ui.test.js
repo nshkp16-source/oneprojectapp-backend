@@ -44,6 +44,15 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
   assert.match(dashboard, /<div><small>Activity coverage<\/small>/);
 });
 
+test('opening an activity focuses its card until Back to activities is clicked', () => {
+  const dashboard = scripts.join('\n');
+  const activityTab = dashboard.match(/'planning-execution': \{[\s\S]*?toggle: \(id\) => _wsToggleDetail\(id, \{[\s\S]*?\n    \}\),/);
+  assert.ok(activityTab, 'Planning & Execution tab toggle was not found');
+  assert.match(activityTab[0], /focus:\s*true/);
+  assert.match(dashboard, /backKey === 'planning-execution' \? '← Back to activities'/);
+  assert.match(dashboard, /if \(isOpen && ownCard\?\.classList\.contains\('bottom-item-focused'\)\) \{ restoreBottomList\(\); return; \}/);
+});
+
 test('milestone permission requests expose consultant decisions and gated contractor entry', () => {
   const dashboard = scripts.join('\n');
   assert.match(dashboard, /data-p3-progress-decision="grant_milestone"/);
