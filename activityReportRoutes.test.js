@@ -78,7 +78,7 @@ test('activity report: contractor, consultant and client each get their own view
     `UPDATE planning_execution
      SET linked_file_name = 'Activity plan.pdf', linked_file_url = 'https://files.test/activity-plan.pdf'
      WHERE id = $1`, [act.id]);
-  await pool.query(`UPDATE workspace_work_center SET report_mode = 'pdf' WHERE id = $1`, [task.id]);
+  await pool.query(`UPDATE workspace_work_center SET report_mode = 'system' WHERE id = $1`, [task.id]);
   await pool.query(
     `UPDATE workspace_work_center_progress
      SET attachment_name = 'Completed task report.pdf', attachment_url = 'https://files.test/completed-report.pdf'

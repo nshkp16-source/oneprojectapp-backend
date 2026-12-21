@@ -56,8 +56,6 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.work_done, p.quantity_done,
               p.progress_pct, p.issues, p.notes, p.weather, p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
               p.attachment_name, p.attachment_url, p.id AS report_id,
-              CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
-                   ELSE w.report_mode END AS effective_report_mode,
               tm.display_name, tm.email,
               COALESCE((SELECT json_agg(json_build_object('file_name', ph.file_name, 'file_url', ph.file_url,
                           'captured_at', ph.captured_at) ORDER BY ph.seq)
@@ -72,7 +70,6 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
                         FROM work_center_report_resources rr WHERE rr.report_id = p.id), '[]'::json) AS resources
        FROM workspace_work_center_progress p
        JOIN workspace_work_center w ON w.id = p.task_id
-       LEFT JOIN planning_execution pe ON pe.id = w.activity_id
        JOIN team_members tm ON tm.id = p.member_id
        WHERE w.activity_id = $1 AND p.validation_status = 'approved'
        ORDER BY p.report_date, p.submitted_at, p.id`, [activityId]),
@@ -289,8 +286,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       target_quantity: t.target_quantity == null ? null : toNum(t.target_quantity), progress_pct: toNum(t.progress_pct),
     })),
     completed_report_pdfs: reports.rows
-      .filter((r) => r.effective_report_mode === 'pdf'
-        && r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))
+      .filter((r) => r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))
       .map((r) => ({
         report_id: r.report_id, task_id: r.task_id, task_title: r.task_title,
         report_date: dateOnly(r.report_date), file_name: r.attachment_name || 'Completed task report.pdf',
