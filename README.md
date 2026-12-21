@@ -75,6 +75,7 @@ The support form sends messages through the existing SendGrid transporter at `PO
 12. Workflow notifications resolve to their activity, task, verification, or milestone destination after project-membership and entity access checks.
 13. Execution-entry delay values are calculated from the activity's planned end and actual finish (or the current date while open); a fully certified activity without an actual-finish date stops accruing delay. Submitted delay values are ignored.
 14. Pending verification requests past their response date notify consultant leaders and pending inspectors once per day.
+15. Activity PDF downloads include the generated progress summary and the activity's linked PDF plan; users can select approved custom task-report PDFs to append. Task PDF downloads offer the same selection for that task. Blank templates are not appended.
 
 ## Changes in the latest revision
 

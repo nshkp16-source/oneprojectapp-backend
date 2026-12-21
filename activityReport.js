@@ -39,11 +39,15 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
   today.setHours(0, 0, 0, 0);
   const asOf = asOfDate ? dayStart(asOfDate) : today;
 
-  const [tasks, stages, reports, checklists, rework, certificates, plannedRes, activityFiles, taskFiles, milestoneMeta] = await Promise.all([
+  const [tasks, stages, reports, reportCounts, checklists, rework, certificates, plannedRes, activityFiles, taskFiles, milestoneMeta] = await Promise.all([
     pool.query(
       `SELECT w.id, w.title, w.status, w.weight_pct, w.target_quantity, w.progress_pct,
-              w.linked_file_name, w.linked_file_url
-       FROM workspace_work_center w WHERE w.activity_id = $1 ORDER BY w.id`, [activityId]),
+              w.linked_file_name, w.linked_file_url,
+              CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                   ELSE w.report_mode END AS effective_report_mode
+       FROM workspace_work_center w
+       LEFT JOIN planning_execution pe ON pe.id = w.activity_id
+       WHERE w.activity_id = $1 ORDER BY w.id`, [activityId]),
     pool.query(
       `SELECT s.task_id, w.title AS task_title, s.title, s.is_hold_point, s.completed_at, s.hold_verified_at
        FROM task_stages s JOIN workspace_work_center w ON w.id = s.task_id
@@ -51,7 +55,10 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
     pool.query(
       `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.work_done, p.quantity_done,
               p.progress_pct, p.issues, p.notes, p.weather, p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
-              p.attachment_name, p.attachment_url, tm.display_name, tm.email,
+              p.attachment_name, p.attachment_url, p.id AS report_id,
+              CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                   ELSE w.report_mode END AS effective_report_mode,
+              tm.display_name, tm.email,
               COALESCE((SELECT json_agg(json_build_object('file_name', ph.file_name, 'file_url', ph.file_url,
                           'captured_at', ph.captured_at) ORDER BY ph.seq)
                         FROM work_center_report_photos ph WHERE ph.report_id = p.id), '[]'::json) AS photos,
@@ -65,9 +72,17 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
                         FROM work_center_report_resources rr WHERE rr.report_id = p.id), '[]'::json) AS resources
        FROM workspace_work_center_progress p
        JOIN workspace_work_center w ON w.id = p.task_id
+       LEFT JOIN planning_execution pe ON pe.id = w.activity_id
        JOIN team_members tm ON tm.id = p.member_id
        WHERE w.activity_id = $1 AND p.validation_status = 'approved'
        ORDER BY p.report_date, p.submitted_at, p.id`, [activityId]),
+    pool.query(
+      `SELECT COUNT(*) FILTER (WHERE p.validation_status = 'approved')::int AS approved,
+              COUNT(*) FILTER (WHERE p.validation_status = 'pending')::int AS pending,
+              COUNT(*) FILTER (WHERE p.validation_status = 'rejected')::int AS rejected
+       FROM workspace_work_center_progress p
+       JOIN workspace_work_center w ON w.id = p.task_id
+       WHERE w.activity_id = $1`, [activityId]),
     pool.query(
       `SELECT c.title, w.title AS task_title,
               COUNT(i.id)::int AS items, COUNT(i.id) FILTER (WHERE i.is_complete)::int AS done
@@ -252,6 +267,9 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       milestone_weight_pct: toNum(activity.milestone_weight_pct),
       drives_milestone: activity.side === 'Contractor'
         && Boolean(activity.baseline_milestone_id || activity.additional_milestone_id),
+      planned_pdf: activity.linked_file_url && /\.pdf(?:$|[?#])/i.test(String(activity.linked_file_name || activity.linked_file_url))
+        ? { file_name: activity.linked_file_name || 'Activity plan.pdf', file_url: activity.linked_file_url }
+        : null,
     },
     progress: {
       claimed_pct: claimedPct, certified_pct: certifiedPct, planned_today_pct: plannedToday,
@@ -260,6 +278,8 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       achieved_pace: daysElapsed ? round3(claimedQty / daysElapsed) : null,
       days_left: daysLeft,
     },
+    report_counts: Object.fromEntries(Object.entries(reportCounts.rows[0] || {})
+      .map(([key, value]) => [key, Number(value) || 0])),
     quantities: {
       claimed: claimedQty, certified: certifiedQty, claimed_not_certified: certifiedQty == null ? null : round3(Math.max(0, claimedQty - certifiedQty)),
       planned: plannedQty, remaining: remainingQty, unit: activity.unit || '',
@@ -268,6 +288,14 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       id: t.id, title: t.title, status: t.status, weight_pct: toNum(t.weight_pct),
       target_quantity: t.target_quantity == null ? null : toNum(t.target_quantity), progress_pct: toNum(t.progress_pct),
     })),
+    completed_report_pdfs: reports.rows
+      .filter((r) => r.effective_report_mode === 'pdf'
+        && r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))
+      .map((r) => ({
+        report_id: r.report_id, task_id: r.task_id, task_title: r.task_title,
+        report_date: dateOnly(r.report_date), file_name: r.attachment_name || 'Completed task report.pdf',
+        file_url: r.attachment_url,
+      })),
     daily_log: dailyLog,
     resources: { rows: [...rows.values()] },
     quality: {

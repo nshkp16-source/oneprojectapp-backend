@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as acorn from 'acorn';
+import { PDFDocument, StandardFonts } from 'pdf-lib';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
@@ -20,6 +21,14 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /card\.report = null/);
   assert.match(dashboard, /data-pe-preview-report/);
   assert.match(dashboard, /ensureActivityReport/);
+  assert.match(dashboard, /Select completed task-report PDFs to add after the activity summary and planned activity document/);
+  assert.match(dashboard, /Select completed PDFs to append after the generated task summary/);
+  assert.match(dashboard, /completed_report_pdfs/);
+  assert.match(dashboard, /planned_pdf/);
+  assert.match(dashboard, /_peAppendReportPdfs\(pdfDoc/);
+  assert.match(dashboard, /const drawDailyLogTable = \(\) =>/);
+  assert.match(dashboard, /reportCounts\.rejected/);
+  assert.match(dashboard, /validation_status === 'approved'/);
   assert.doesNotMatch(dashboard, /\['preview', 'Preview'/);
 });
 
@@ -109,7 +118,7 @@ test('activity and task edits open their familiar forms and save through update 
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
-  '_peDownloadActivityReportPdf',
+  '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
   '_peWorkByTaskHtml', '_wcInitReportWizard'];
@@ -119,6 +128,26 @@ const source = scripts.map((script) => {
     .map((node) => script.slice(node.start, node.end)).join('\n');
 }).join('\n');
 for (const name of names) assert.match(source, new RegExp(`function ${name}\\(`), `${name} was not found`);
+
+test('activity report download appends selected completed PDFs after its generated summary', async () => {
+  const attachment = await PDFDocument.create();
+  attachment.addPage();
+  const attachmentBytes = await attachment.save();
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts } },
+    _safeHttpsUrl: (url) => String(url).startsWith('https://') ? url : null,
+    fetch: async () => ({ ok: true, arrayBuffer: async () => attachmentBytes }),
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  context.pdfDoc = await PDFDocument.create();
+  context.pdfDoc.addPage();
+  await vm.runInContext(`_peAppendReportPdfs(pdfDoc, [{
+    task_title: 'Excavation', report_date: '2026-11-02',
+    file_name: 'Completed report.pdf', file_url: 'https://files.test/report.pdf'
+  }])`, context);
+  assert.equal(context.pdfDoc.getPageCount(), 3); // generated summary, appendix cover, completed report
+});
 
 test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {
   assert.match(source, /One short form: what I did, how much, photos, notes, submit/);

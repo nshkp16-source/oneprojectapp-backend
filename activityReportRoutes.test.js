@@ -74,18 +74,32 @@ test('fixture: report approved, then certify needs a note and gets a certificate
 });
 
 test('activity report: contractor, consultant and client each get their own view', async () => {
+  await pool.query(
+    `UPDATE planning_execution
+     SET linked_file_name = 'Activity plan.pdf', linked_file_url = 'https://files.test/activity-plan.pdf'
+     WHERE id = $1`, [act.id]);
+  await pool.query(`UPDATE workspace_work_center SET report_mode = 'pdf' WHERE id = $1`, [task.id]);
+  await pool.query(
+    `UPDATE workspace_work_center_progress
+     SET attachment_name = 'Completed task report.pdf', attachment_url = 'https://files.test/completed-report.pdf'
+     WHERE task_id = $1 AND validation_status = 'approved'`, [task.id]);
   const path = `/api/planning-execution/${act.id}/activity-report?projectId=1`;
   const c = await call('GET', path, leader); assert.equal(c.status, 200, JSON.stringify(c.body).slice(0, 400));
-  console.log('contractor keys:', Object.keys(c.body).join(','));
   assert.equal(Number(c.body.quantities.claimed), 150);
+  assert.deepEqual(c.body.report_counts, { approved: 1, pending: 0, rejected: 0 });
+  assert.equal(c.body.activity.planned_pdf.file_name, 'Activity plan.pdf');
+  assert.equal(c.body.completed_report_pdfs.length, 1);
+  assert.equal(c.body.completed_report_pdfs[0].task_title, 'All');
+  assert.equal(c.body.completed_report_pdfs[0].file_name, 'Completed task report.pdf');
   assert.equal(c.body.certificates.length, 1);
   assert.equal(c.body.certificates[0].note, 'Measured on site.');
   const k = await call('GET', path, cons); assert.equal(k.status, 200, JSON.stringify(k.body).slice(0, 400));
   assert.equal(Number(k.body.quantities.claimed), 150);
   const cl = await call('GET', path, client); assert.equal(cl.status, 200, JSON.stringify(cl.body).slice(0, 400));
-  console.log('client keys:', Object.keys(cl.body).join(','));
   assert.equal(Object.keys(cl.body.quantities || {}).includes('claimed'), false, 'client must not see claimed');
   assert.equal(cl.body.daily_log === undefined || cl.body.daily_log.length === 0, true, 'client must not see the daily log');
+  assert.equal(cl.body.activity.planned_pdf, undefined, 'client must not receive the internal planned file');
+  assert.equal(cl.body.completed_report_pdfs, undefined, 'client must not receive custom completed reports');
 });
 
 test('milestone log carries the certificate note and id on the activity entry', async () => {
