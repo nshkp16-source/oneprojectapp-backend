@@ -31,6 +31,7 @@ const HELPERS = ['_wcFmtDate', '_wcReportDelayDays', '_uiLabelStyle', '_wcReadFi
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_wcUpdateSupportingAttachmentGroup', '_wcSupportingAttachmentGroupHtml',
   '_wcReportSupportingAttachmentsHtml', '_wcFilesHtml', '_wcQueryPanelHtml', '_wcTabifyDetail',
   '_wcCollectTaskFiles', '_wcInitTaskFiles', '_wcOpenTaskFilesViewer',
+  '_wcOverviewHtml',
   '_wcOpenOfflineReportDb', '_wcQueueOfflineTaskAttachments',
   '_wcDownloadTaskPdf',
   '_wcCardHeaderHtml', '_wcCardTilesHtml',
@@ -131,6 +132,12 @@ function views() {
       dom.window.document.body.innerHTML = vm.runInContext('_wcCardHeaderHtml(window.__t, window.__location)', ctx);
       return dom.window.document;
     },
+    overview: (t, e = []) => {
+      dom.window.__t = t; dom.window.__e = e;
+      dom.window.document.body.innerHTML = vm.runInContext(
+        `_wcOverviewHtml(window.__t, window.__e, [], {}, false)`, ctx);
+      return dom.window.document;
+    },
     attachments: (t, e, files, leader) => {
       dom.window.__t = t; dom.window.__e = e; dom.window.__files = files;
       dom.window.document.body.innerHTML = vm.runInContext('_wcFilesHtml(window.__t, window.__e, window.__files, ' + leader + ')', ctx);
@@ -158,6 +165,22 @@ const entries = [
   { id: 2, report_date: '2026-03-11', member_id: 101, member_email: 'a@x', work_done: 'Dug more', quantity_done: '30.000', progress_pct: 35, validation_status: 'approved', validation_notes: 'Good', materials: 'Survey stakes', notes: 'Levels checked' },
   { id: 3, report_date: '2026-03-12', member_id: 101, member_email: 'a@x', work_done: 'Overstated', quantity_done: '99.000', progress_pct: 99, validation_status: 'voided', void_reason: 'Measured wrongly' },
 ];
+
+test('custom PDF task Overview embeds submitted reports and omits system-only reported totals', () => {
+  const customTask = { ...task, effective_report_mode: 'pdf' };
+  const reports = [
+    { id: 8, report_date: '2026-03-11', validation_status: 'approved', attachment_name: 'completed.pdf',
+      attachment_url: 'https://files.test/completed.pdf', work_done: 'Foundation poured', progress_pct: 45 },
+  ];
+  const custom = views().overview(customTask, reports);
+  assert.ok(custom.querySelector('[data-wc-custom-reports] iframe[src^="https://files.test/completed.pdf"]'));
+  assert.match(custom.body.textContent, /Foundation poured/);
+  assert.doesNotMatch(custom.body.textContent, /Reported so far/);
+
+  const system = views().overview(task, reports);
+  assert.match(system.body.textContent, /Reported so far/);
+  assert.equal(system.querySelector('[data-wc-custom-reports]'), null);
+});
 
 test('member view: quantity field instead of a bare percentage, share line, figures and the void reason', () => {
   const d = views().member(task, entries);

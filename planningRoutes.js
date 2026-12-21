@@ -516,9 +516,13 @@ function registerActivityRoutes(app, deps) {
       const taskRows = clientView || consultantView ? [] : (await pool.query(
         `SELECT w.id, w.title, w.description, w.assigned_members, w.status, w.start_date, w.end_date,
                 w.weight_pct, w.target_quantity, w.progress_pct, w.priority,
+                CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
+                     ELSE w.report_mode END AS effective_report_mode,
                 (SELECT COUNT(*)::int FROM workspace_work_center_progress p
                  WHERE p.task_id = w.id AND p.validation_status = 'pending') AS pending_report_count
-         FROM workspace_work_center w WHERE w.activity_id = $1 ORDER BY w.id`, [activityId])).rows;
+         FROM workspace_work_center w
+         LEFT JOIN planning_execution pe ON pe.id = w.activity_id
+         WHERE w.activity_id = $1 ORDER BY w.id`, [activityId])).rows;
       const stages = clientView || consultantView ? [] : (await pool.query(
         `SELECT s.id, s.task_id, s.seq, s.title, s.weight_pct, s.is_hold_point,
                 s.completed_at, s.hold_verified_at

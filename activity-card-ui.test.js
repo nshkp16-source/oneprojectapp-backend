@@ -294,6 +294,15 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
     ...linkedCard,
     viewer_side: 'Contractor',
     can_edit_activity: true,
+    tasks: [{ id: 31, title: 'Foundation', effective_report_mode: 'pdf' }],
+    progress_reports: [{
+      task_id: 31,
+      task_title: 'Foundation',
+      report_date: '2026-12-14',
+      attachment_name: 'completed-foundation.pdf',
+      attachment_url: 'https://files.test/completed-foundation.pdf',
+      work_done: 'Foundation works completed.',
+    }],
     custom_reports: [{
       id: 12,
       report_date: '2026-12-15',
@@ -309,6 +318,8 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(customReport, /Add custom report/);
   assert.match(customReport, /data-pe-custom-preview="12"/);
   assert.match(customReport, /Report PDF/);
+  assert.match(customReport, /data-pe-completed-custom-reports/);
+  assert.match(customReport, /src="https:\/\/files\.test\/completed-foundation\.pdf#toolbar=1&navpanes=0"/);
 
   const client = render({
     viewer_side: 'Client',
