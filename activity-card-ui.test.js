@@ -23,7 +23,7 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /data-pe-report-files/);
   assert.match(dashboard, /data-activity-package-preview/);
   assert.match(dashboard, /ensureActivityReport/);
-  assert.match(dashboard, /Latest only/);
+  assert.match(dashboard, /Latest report per task/);
   assert.match(dashboard, /Let me choose/);
   assert.match(dashboard, /Select completed PDFs to append after the generated task summary/);
   assert.match(dashboard, /completed_report_pdfs/);
@@ -51,6 +51,35 @@ test('opening an activity focuses its card until Back to activities is clicked',
   assert.match(activityTab[0], /focus:\s*true/);
   assert.match(dashboard, /backKey === 'planning-execution' \? '← Back to activities'/);
   assert.match(dashboard, /if \(isOpen && ownCard\?\.classList\.contains\('bottom-item-focused'\)\) \{ restoreBottomList\(\); return; \}/);
+});
+
+test('activity Overview groups task report files by task and keeps attachment names regular weight', () => {
+  const card = {
+    viewer_side: 'Contractor',
+    can_edit_activity: true,
+    activity: {
+      id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage',
+      start_date: '2026-12-01', end_date: '2026-12-31',
+    },
+    tasks: [{ id: 1, title: 'Formwork' }, { id: 2, title: 'Reinforcement' }],
+    progress_reports: [
+      { id: 10, task_id: 1, task_title: 'Formwork', report_date: '2026-12-08', submitted_at: '2026-12-08T09:00:00Z', attachment_name: 'formwork-first.pdf', attachment_url: 'https://files.test/formwork-first.pdf' },
+      { id: 11, task_id: 1, task_title: 'Formwork', report_date: '2026-12-08', submitted_at: '2026-12-08T15:00:00Z', attachment_name: 'formwork-latest.pdf', attachment_url: 'https://files.test/formwork-latest.pdf' },
+      { id: 12, task_id: 2, task_title: 'Reinforcement', report_date: '2026-12-18', submitted_at: '2026-12-18T10:00:00Z', attachment_name: 'reinforcement.pdf', attachment_url: 'https://files.test/reinforcement.pdf' },
+    ],
+  };
+  const markup = render(card, 'ContractorPM');
+  assert.match(markup, /Activity overview/);
+  assert.match(markup, /Activity progress report/);
+  assert.match(markup, /Planned activity document/);
+  assert.match(markup, /Task 1: Formwork/);
+  assert.match(markup, /Task 2: Reinforcement/);
+  assert.match(markup, /formwork-first\.pdf/);
+  assert.match(markup, /formwork-latest\.pdf/);
+  assert.match(markup, /data-pe-tab="attachments"/);
+  assert.match(markup, /data-pe-attachment-upload/);
+  assert.doesNotMatch(markup, /data-pe-files-fold/);
+  assert.doesNotMatch(markup, /<strong[^>]*>[^<]*formwork-first\.pdf/);
 });
 
 test('milestone permission requests expose consultant decisions and gated contractor entry', () => {
@@ -130,7 +159,7 @@ test('activity and task edits open their familiar forms and save through update 
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
-  '_peActivityReportTaskItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
+  '_peActivityReportTaskItems', '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
   '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
@@ -162,7 +191,7 @@ test('activity report download appends selected completed PDFs after its generat
   assert.equal(context.pdfDoc.getPageCount(), 3); // generated summary, appendix cover, completed report
 });
 
-test('activity task-report options retain chronological order for all and latest selection', () => {
+test('task-report ordering keeps all reports chronological and latest selection keeps one per task', () => {
   const context = {
     _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
   };
@@ -170,13 +199,65 @@ test('activity task-report options retain chronological order for all and latest
   vm.runInContext(source, context);
   const items = vm.runInContext(`_peActivityReportTaskItems({
     completed_report_pdfs: [
-      { report_id: 2, report_date: '2026-12-15', file_name: 'Latest.pdf', file_url: 'https://files.test/latest.pdf' },
-      { report_id: 1, report_date: '2026-12-10', file_name: 'Earlier.pdf', file_url: 'https://files.test/earlier.pdf' }
+      { report_id: 11, task_id: 1, report_date: '2026-12-15', file_name: 'Latest formwork.pdf', file_url: 'https://files.test/latest-formwork.pdf' },
+      { report_id: 20, task_id: 2, report_date: '2026-12-10', file_name: 'Reinforcement.pdf', file_url: 'https://files.test/reinforcement.pdf' },
+      { report_id: 10, task_id: 1, report_date: '2026-12-08', file_name: 'Earlier formwork.pdf', file_url: 'https://files.test/earlier-formwork.pdf' },
+      { report_id: 11, task_id: 1, report_date: '2026-12-15', file_name: 'Latest formwork attachment.pdf', file_url: 'https://files.test/latest-formwork-attachment.pdf' }
     ]
   })`, context);
   const ordered = [...items].map((item) => item.file_name);
-  assert.deepEqual(ordered, ['Earlier.pdf', 'Latest.pdf']);
-  assert.equal(ordered[ordered.length - 1], 'Latest.pdf');
+  assert.deepEqual(ordered, ['Earlier formwork.pdf', 'Reinforcement.pdf', 'Latest formwork.pdf', 'Latest formwork attachment.pdf']);
+  const latest = vm.runInContext(`_peLatestTaskReportItems(${JSON.stringify([...items])}).map((item) => item.file_name)`, context);
+  assert.deepEqual([...latest], ['Reinforcement.pdf', 'Latest formwork.pdf', 'Latest formwork attachment.pdf']);
+});
+
+test('activity download defaults to the plan and the latest report for each task', async () => {
+  const listeners = {};
+  const modes = [
+    { value: 'latest', checked: true, addEventListener() {} },
+    { value: 'all', checked: false, addEventListener() {} },
+    { value: 'choose', checked: false, addEventListener() {} },
+  ];
+  const body = {
+    querySelectorAll(selector) {
+      if (selector === '[name="activity-task-report-mode"]') return modes;
+      return [];
+    },
+    querySelector(selector) {
+      if (selector === '[data-activity-include-plan]') return { checked: true };
+      if (selector === '[data-activity-include-custom]' || selector === '[data-activity-include-other]')
+        return { checked: false };
+      return null;
+    },
+  };
+  const foot = {
+    querySelector(selector) {
+      return { addEventListener: (_event, handler) => { listeners[selector] = handler; } };
+    },
+  };
+  const context = {
+    _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
+    escapeHtml: (value) => String(value),
+    _dcModal: () => ({ body, foot, close() {} }),
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  const pending = vm.runInContext(`_peChooseActivityReportPackage({
+    plannedItem: { file_name: 'Plan.pdf', file_url: 'https://files.test/plan.pdf' },
+    taskReports: [
+      { report_id: 1, task_id: 1, report_date: '2026-12-08', file_name: 'Old formwork.pdf', file_url: 'https://files.test/old.pdf' },
+      { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork.pdf', file_url: 'https://files.test/new.pdf' },
+      { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork annex.pdf', file_url: 'https://files.test/new-annex.pdf' },
+      { report_id: 3, task_id: 2, report_date: '2026-12-10', file_name: 'Reinforcement.pdf', file_url: 'https://files.test/reinforcement.pdf' }
+    ],
+    customReports: [], otherFiles: [], onPreview: async () => {}
+  })`, context);
+  listeners['[data-activity-package-download]']();
+  const choice = await pending;
+  assert.deepEqual([...choice.baseItems].map((item) => item.file_name), ['Plan.pdf']);
+  assert.deepEqual([...choice.appendItems].map((item) => item.file_name), [
+    'New formwork.pdf', 'New formwork annex.pdf', 'Reinforcement.pdf',
+  ]);
 });
 
 test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {
@@ -238,13 +319,13 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(linked, /data-pe-tab="work"/);   // Tasks and Progress now live together in the Work tab
   assert.match(linked, /Counts toward/);
   assert.match(linked, /data-pe-summary-preview/);
-  assert.match(linked, /Summary report/);
+  assert.match(linked, /Activity progress report/);
   assert.match(linked, /Report files/);
   assert.match(linked, /Download activity report/);
   assert.match(linked, /data-pe-download-report/);
   assert.doesNotMatch(linked, /data-pe-tab="preview"/);
   assert.doesNotMatch(linked, /More figures/);
-  assert.match(linked, /data-pe-files-fold/); // Files remain available in a folded overview panel
+  assert.doesNotMatch(linked, /data-pe-files-fold/);
   assert.match(linked, /class="detail-tab"/);
   assert.doesNotMatch(linked, /rc-btn--approve/);
   assert.doesNotMatch(linked, /Activity dates|Created by|>Title</);

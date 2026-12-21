@@ -53,7 +53,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
        FROM task_stages s JOIN workspace_work_center w ON w.id = s.task_id
        WHERE w.activity_id = $1 ORDER BY s.task_id, s.seq`, [activityId]),
     pool.query(
-      `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.work_done, p.quantity_done,
+      `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.submitted_at, p.work_done, p.quantity_done,
               p.progress_pct, p.issues, p.notes, p.weather, p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
               p.attachment_name, p.attachment_url, p.id AS report_id,
               tm.display_name, tm.email,
@@ -289,7 +289,8 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       .filter((r) => r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))
       .map((r) => ({
         report_id: r.report_id, task_id: r.task_id, task_title: r.task_title,
-        report_date: dateOnly(r.report_date), file_name: r.attachment_name || 'Completed task report.pdf',
+        report_date: dateOnly(r.report_date), submitted_at: r.submitted_at || null,
+        file_name: r.attachment_name || 'Completed task report.pdf',
         file_url: r.attachment_url,
       })),
     daily_log: dailyLog,
