@@ -47,11 +47,17 @@ test('activity-driven milestone UI removes duplicate progress figures', () => {
 
 test('opening an activity focuses its card until Back to activities is clicked', () => {
   const dashboard = scripts.join('\n');
+  const styleStart = html.indexOf('<style>');
+  const styleEnd = html.indexOf('</style>', styleStart);
+  const styles = html.slice(styleStart, styleEnd);
   const activityTab = dashboard.match(/'planning-execution': \{[\s\S]*?toggle: \(id\) => _wsToggleDetail\(id, \{[\s\S]*?\n    \}\),/);
   assert.ok(activityTab, 'Planning & Execution tab toggle was not found');
   assert.match(activityTab[0], /focus:\s*true/);
   assert.match(dashboard, /backKey === 'planning-execution' \? '← Back to activities'/);
   assert.match(dashboard, /if \(isOpen && ownCard\?\.classList\.contains\('bottom-item-focused'\)\) \{ restoreBottomList\(\); return; \}/);
+  assert.match(styles, /bottom-item-focused\[data-tab-key="planning-execution"\][\s\S]*?\.pe-row-meta[\s\S]*?display:\s*none/);
+  assert.match(styles, /bottom-item-focused\[data-tab-key="planning-execution"\][\s\S]*?\.pe-row-bar[\s\S]*?display:\s*none/);
+  assert.match(styles, /bottom-item-focused\[data-tab-key="planning-execution"\][\s\S]*?\.pe-row-side[\s\S]*?display:\s*none/);
 });
 
 test('activity Overview groups task report files by task and keeps attachment names regular weight', () => {
@@ -73,6 +79,7 @@ test('activity Overview groups task report files by task and keeps attachment na
   assert.match(markup, /Activity overview/);
   assert.match(markup, /Activity progress report/);
   assert.match(markup, /Planned activity document/);
+  assert.match(markup, /class="rc-btn pe-report-download" data-pe-download-report/);
   assert.match(markup, /Task 1: Formwork/);
   assert.match(markup, /Task 2: Reinforcement/);
   assert.match(markup, /formwork-first\.pdf/);
