@@ -8,6 +8,8 @@
 // viewer may not see: a client gets certified figures and the milestone Site photos only, and the contractor's
 // pending reports are added only for the contractor's own side.
 
+import { activityProgress, taskProgress } from './progressRules.js';
+
 const toNum = (v) => (v == null || v === '' ? 0 : Number(v) || 0);
 const round1 = (x) => Math.round((Number(x) + Number.EPSILON) * 10) / 10;
 const round3 = (x) => Math.round((Number(x) + Number.EPSILON) * 1000) / 1000;
@@ -30,9 +32,10 @@ const displayName = (row) => String(row.display_name || row.email || 'Team membe
 
 /**
  * @param {import('pg').Pool} pool
- * @param {{ activity: object, asOfDate?: string }} opts  activity is the planning_execution row
+ * @param {{ activity: object, asOfDate?: string, period?: { from: string, to: string } }} opts
+ * activity is the planning_execution row; period totals only include approved reports.
  */
-export async function buildActivityReport(pool, { activity, asOfDate = null }) {
+export async function buildActivityReport(pool, { activity, asOfDate = null, period = null }) {
   const activityId = activity.id;
   const projectId = activity.project_id;
   const today = new Date();
@@ -41,7 +44,9 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
 
   const [tasks, stages, reports, reportCounts, checklists, rework, certificates, plannedRes, activityFiles, taskFiles, milestoneMeta] = await Promise.all([
     pool.query(
-      `SELECT w.id, w.title, w.status, w.weight_pct, w.target_quantity, w.progress_pct,
+      `SELECT w.id, w.title, w.description, w.work_package, w.start_date, w.end_date,
+              w.status, w.weight_pct, w.target_quantity, w.progress_pct,
+              COALESCE(w.activity_type, pe.activity_type) AS activity_type,
               w.linked_file_name, w.linked_file_url,
               CASE WHEN w.report_mode = 'inherit' THEN COALESCE(pe.report_mode, 'system')
                    ELSE w.report_mode END AS effective_report_mode
@@ -49,12 +54,13 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
        LEFT JOIN planning_execution pe ON pe.id = w.activity_id
        WHERE w.activity_id = $1 ORDER BY w.id`, [activityId]),
     pool.query(
-      `SELECT s.task_id, w.title AS task_title, s.title, s.is_hold_point, s.completed_at, s.hold_verified_at
+      `SELECT s.id, s.task_id, w.title AS task_title, s.title, s.is_hold_point, s.completed_at, s.hold_verified_at
        FROM task_stages s JOIN workspace_work_center w ON w.id = s.task_id
        WHERE w.activity_id = $1 ORDER BY s.task_id, s.seq`, [activityId]),
     pool.query(
       `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.submitted_at, p.work_done, p.quantity_done,
-              p.progress_pct, p.issues, p.notes, p.weather, p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
+              p.quantity_failed, p.stage_id, p.progress_pct, p.validation_status, p.issues, p.notes, p.weather,
+              p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
               p.attachment_name, p.attachment_url, p.id AS report_id,
               tm.display_name, tm.email,
               COALESCE((SELECT json_agg(json_build_object('file_name', ph.file_name, 'file_url', ph.file_url,
@@ -129,12 +135,29 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
 
   const cutoff = asOfDate ? dateOnly(asOfDate) : null;
   const approved = reports.rows.filter((r) => !cutoff || dateOnly(r.report_date) <= cutoff);
+  const certificatesAsOf = certificates.rows.filter((c) =>
+    !cutoff || dateOnly(c.cut_off_date || c.decided_at) <= cutoff);
 
   // ── quantities and progress ───────────────────────────────────────────────
   const plannedQty = activity.planned_quantity == null ? null : toNum(activity.planned_quantity);
   const claimedQty = round3(approved.reduce((sum, r) => sum + toNum(r.quantity_done), 0));
-  const certifiedPct = toNum(activity.certified_progress_pct);
-  const claimedPct = toNum(activity.progress_pct);
+  const tasksAtCutoff = tasks.rows.map((task) => {
+    const taskReports = approved.filter((r) => Number(r.task_id) === Number(task.id));
+    const taskStages = stages.rows.filter((stage) => Number(stage.task_id) === Number(task.id));
+    return {
+      ...task,
+      progress_pct: taskProgress(task.activity_type || activity.activity_type, task, taskReports, taskStages),
+    };
+  });
+  const latestCertificate = certificatesAsOf
+    .filter((c) => c.effective_status === 'verified' || c.effective_status === 'verified_with_changes')
+    .at(-1);
+  const certifiedPct = cutoff
+    ? toNum(latestCertificate?.effective_certified_progress_pct)
+    : toNum(activity.certified_progress_pct);
+  const claimedPct = cutoff && tasks.rows.length
+    ? activityProgress(tasksAtCutoff)
+    : toNum(activity.progress_pct);
   const certifiedQty = plannedQty == null ? null : round3(plannedQty * certifiedPct / 100);
   const start = dayStart(dateOnly(activity.start_date));
   const end = dayStart(dateOnly(activity.end_date));
@@ -157,9 +180,20 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       task_title: r.task_title,
       reported_by_name: displayName(r),
       work_done: r.work_done || r.notes || '',
-      quantity: toNum(r.quantity_done),
+      quantity: r.quantity_done == null ? null : toNum(r.quantity_done),
       running_total: running,
       weather: r.weather || null,
+      progress_pct: r.progress_pct == null ? null : toNum(r.progress_pct),
+      quantity_failed: toNum(r.quantity_failed),
+      issues: r.issues || '',
+      delay_cause: r.delay_cause || null,
+      delay_note: r.delay_note || '',
+      delay_days: toNum(r.delay_days),
+      safety_note: r.safety_note || '',
+      next_plan: r.next_plan || '',
+      report_mode: tasks.rows.find((task) => Number(task.id) === Number(r.task_id))?.effective_report_mode || 'system',
+      resources: r.resources || [],
+      photos: r.photos || [],
     };
   });
 
@@ -174,6 +208,10 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       planned_hours: p.planned_hours == null ? null : toNum(p.planned_hours),
       used_quantity: 0, used_hours: 0, linked: true,
     };
+    if (period) {
+      row.period_used_quantity = 0;
+      row.period_used_hours = 0;
+    }
     rows.set(`p${p.id}`, row);
     byPlannedId.set(Number(p.id), row);
   }
@@ -187,11 +225,19 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
             type: u.resource_type, name: u.name, unit: u.unit || '', task_id: null,
             planned_quantity: null, planned_hours: null, used_quantity: 0, used_hours: 0, linked: false,
           });
+          if (period) {
+            rows.get(k).period_used_quantity = 0;
+            rows.get(k).period_used_hours = 0;
+          }
         }
         return rows.get(k);
       })();
       target.used_quantity = round3(target.used_quantity + toNum(u.quantity));
       target.used_hours = round3(target.used_hours + toNum(u.hours));
+      if (period && dateOnly(r.report_date) >= period.from && dateOnly(r.report_date) <= period.to) {
+        target.period_used_quantity = round3(target.period_used_quantity + toNum(u.quantity));
+        target.period_used_hours = round3(target.period_used_hours + toNum(u.hours));
+      }
     }
   }
 
@@ -240,7 +286,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
   }
 
   // ── certificates and what still needs verification ────────────────────────
-  const decided = certificates.rows;
+  const decided = certificatesAsOf;
   const certified = decided.filter((c) => c.effective_status === 'verified' || c.effective_status === 'verified_with_changes');
   const lastCertified = certified[certified.length - 1] || null;
   const sinceDate = lastCertified ? dateOnly(lastCertified.cut_off_date || lastCertified.decided_at) : null;
@@ -256,6 +302,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
   return {
     generated_at: new Date().toISOString(),
     as_of_date: dateOnly(asOf),
+    ...(period ? { period: { from: period.from, to: period.to } } : {}),
     activity: {
       id: activity.id, title: activity.title, description: activity.description || '', done_when: activity.done_when || '',
       status: activity.status, side: activity.side, activity_type: activity.activity_type,
@@ -281,9 +328,13 @@ export async function buildActivityReport(pool, { activity, asOfDate = null }) {
       claimed: claimedQty, certified: certifiedQty, claimed_not_certified: certifiedQty == null ? null : round3(Math.max(0, claimedQty - certifiedQty)),
       planned: plannedQty, remaining: remainingQty, unit: activity.unit || '',
     },
-    tasks: tasks.rows.map((t) => ({
-      id: t.id, title: t.title, status: t.status, weight_pct: toNum(t.weight_pct),
+    tasks: tasksAtCutoff.map((t) => ({
+      id: t.id, title: t.title, description: t.description || '', work_package: t.work_package || '',
+      start_date: dateOnly(t.start_date), end_date: dateOnly(t.end_date), status: t.status, weight_pct: toNum(t.weight_pct),
       target_quantity: t.target_quantity == null ? null : toNum(t.target_quantity), progress_pct: toNum(t.progress_pct),
+      report_mode: t.effective_report_mode,
+      hold_points: stages.rows.filter((stage) => Number(stage.task_id) === Number(t.id) && stage.is_hold_point)
+        .map((stage) => stage.title),
     })),
     completed_report_pdfs: reports.rows
       .filter((r) => r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))

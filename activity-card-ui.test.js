@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import * as acorn from 'acorn';
+import { JSDOM } from 'jsdom';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
@@ -30,6 +31,15 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /completed_report_pdfs/);
   assert.match(dashboard, /planned_pdf/);
   assert.match(dashboard, /_peAppendReportPdfs\(pdfDoc/);
+  assert.match(dashboard, /period_used_quantity/);
+  assert.match(dashboard, /_peSystemTaskReportsInPeriod/);
+  assert.match(dashboard, /period-report/);
+  assert.match(dashboard, /method, url, body/);
+  assert.doesNotMatch(dashboard, /localStorage\.(?:getItem|setItem)\(key/);
+  assert.match(dashboard, /updated_at/);
+  assert.match(dashboard, /embedJpg/);
+  assert.match(dashboard, /certificates\.map/);
+  assert.match(dashboard, /Les notes de période sont réservées/);
   assert.match(dashboard, /const drawDailyLogTable = \(\) =>/);
   assert.match(dashboard, /reportCounts\.rejected/);
   assert.match(dashboard, /validation_status === 'approved'/);
@@ -167,7 +177,9 @@ test('activity and task edits open their familiar forms and save through update 
 });
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
-  '_peActivityReportTaskItems', '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
+  '_peActivityReportTaskItems', '_peBuildSystemTaskReportPdf', '_peSystemTaskReportsInPeriod',
+  '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
+  '_peAskPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
   '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
@@ -187,6 +199,7 @@ test('activity report download appends selected completed PDFs after its generat
     window: { PDFLib: { PDFDocument, StandardFonts } },
     _safeHttpsUrl: (url) => String(url).startsWith('https://') ? url : null,
     fetch: async () => ({ ok: true, arrayBuffer: async () => attachmentBytes }),
+    generatedBytes: attachmentBytes,
   };
   vm.createContext(context);
   vm.runInContext(source, context);
@@ -195,8 +208,137 @@ test('activity report download appends selected completed PDFs after its generat
   await vm.runInContext(`_peAppendReportPdfs(pdfDoc, [{
     task_title: 'Excavation', report_date: '2026-11-02',
     file_name: 'Completed report.pdf', file_url: 'https://files.test/report.pdf'
+  }, {
+    task_title: 'Formwork', report_date: '2026-11-03',
+    file_name: 'Generated task report.pdf', generated_pdf: generatedBytes
   }])`, context);
-  assert.equal(context.pdfDoc.getPageCount(), 3); // generated summary, appendix cover, completed report
+  assert.equal(context.pdfDoc.getPageCount(), 5); // summary, two appendix covers, and two report pages
+});
+
+test('system task report appendix contains only approved system reports in the requested period', async () => {
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts } },
+    _peL: (english) => english,
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  const items = await vm.runInContext(`_peSystemTaskReportsInPeriod({
+    activity: { title: 'Bridge deck' },
+    daily_log: [
+      { report_id: 1, task_id: 8, task_title: 'Pour', date: '2026-12-10', report_mode: 'system', work_done: 'Placed concrete', quantity: 12 },
+      { report_id: 2, task_id: 8, task_title: 'Pour', date: '2026-12-11', report_mode: 'pdf', work_done: 'Custom template', quantity: 4 },
+      { report_id: 3, task_id: 9, task_title: 'Cure', date: '2026-12-20', report_mode: 'system', work_done: 'Curing' }
+    ]
+  }, { from: '2026-12-10', to: '2026-12-15' })`, context);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].task_title, 'Pour');
+  assert.equal(items[0].report_date, '2026-12-10');
+  assert.ok(items[0].generated_pdf.length > 0);
+  const generated = await PDFDocument.load(items[0].generated_pdf);
+  assert.equal(generated.getPageCount(), 1);
+});
+
+test('period form reloads by date, saves through the API, and keeps edits open on save errors', async () => {
+  const dom = new JSDOM('', { url: 'http://localhost' });
+  const calls = [];
+  let failSave = true;
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts }, _peDownloadActivityReportPdf: async () => {} },
+    document: dom.window.document,
+    localStorage: dom.window.localStorage,
+    URLSearchParams,
+    API: '/api',
+    escapeHtml: (value) => String(value).replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+    })[char]),
+    _wcFetch: async (url, options = {}) => {
+      calls.push({ url, options });
+      if (options.method === 'PUT') {
+        if (failSave) return { ok: false, status: 500, json: async () => ({ error: 'Save failed.' }) };
+        return { ok: true, json: async () => ({ report: { ...JSON.parse(options.body), updated_at: '2026-03-31T12:00:00Z' } }) };
+      }
+      const params = new URL(url, 'http://localhost').searchParams;
+      return { ok: true, json: async () => ({
+        can_edit: true,
+        report: { from: params.get('from'), to: params.get('to'), summary: `Saved ${params.get('from')}` },
+      }) };
+    },
+    console,
+    setTimeout,
+  };
+  vm.createContext(context);
+  const finalScript = scripts.find((script) => script.includes('const _peExtraFields'));
+  vm.runInContext(finalScript, context);
+  const waitUntil = async (predicate) => {
+    for (let attempt = 0; attempt < 20 && !predicate(); attempt++)
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(predicate(), 'the expected period API request did not complete');
+  };
+
+  const periodPromise = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', true)`, context);
+  await waitUntil(() => dom.window.document.querySelector('[name="summary"]')?.value === 'Saved 2026-03-01');
+  const dialog = dom.window.document.querySelector('[role="dialog"]');
+  const from = dialog.querySelector('[name="from"]');
+  let summary = dialog.querySelector('[name="summary"]');
+  assert.equal(summary.value, 'Saved 2026-03-01');
+
+  from.value = '2026-03-10';
+  from.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await waitUntil(() => dom.window.document.querySelector('[name="summary"]')?.value === 'Saved 2026-03-10');
+  summary = dialog.querySelector('[name="summary"]');
+  assert.equal(summary.value, 'Saved 2026-03-10');
+  summary.value = 'Updated period summary';
+  dialog.querySelector('[data-period-ok]').click();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(dom.window.document.querySelector('[role="dialog"]'), dialog);
+  assert.match(dialog.querySelector('[data-period-error]').textContent, /Save failed/);
+
+  failSave = false;
+  dialog.querySelector('[data-period-ok]').click();
+  const result = await periodPromise;
+  assert.equal(result.from, '2026-03-10');
+  assert.equal(result.summary, 'Updated period summary');
+  assert.equal(calls.filter((call) => call.options.method === 'PUT').length, 2);
+  dom.window.close();
+});
+
+test('period form renders saved values read-only for non-editors and hides them from other sides', async () => {
+  const dom = new JSDOM('', { url: 'http://localhost' });
+  let getCount = 0;
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts }, _peDownloadActivityReportPdf: async () => {} },
+    document: dom.window.document,
+    localStorage: dom.window.localStorage,
+    URLSearchParams,
+    API: '/api',
+    escapeHtml: (value) => String(value),
+    _wcFetch: async () => {
+      getCount++;
+      return { ok: true, json: async () => ({ can_edit: false, report: { summary: 'Saved read-only note' } }) };
+    },
+    console,
+    setTimeout,
+  };
+  vm.createContext(context);
+  vm.runInContext(scripts.find((script) => script.includes('const _peExtraFields')), context);
+
+  const readOnly = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', true)`, context);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const dialog = dom.window.document.querySelector('[role="dialog"]');
+  assert.equal(dialog.querySelector('textarea[name="summary"]'), null);
+  assert.match(dialog.textContent, /Saved read-only note/);
+  dialog.querySelector('[data-period-ok]').click();
+  assert.equal((await readOnly).summary, 'Saved read-only note');
+
+  const hidden = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', false)`, context);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const privateDialog = dom.window.document.querySelector('[role="dialog"]');
+  assert.equal(getCount, 1);
+  assert.equal(privateDialog.querySelector('[data-period-fields]'), null);
+  assert.doesNotMatch(privateDialog.textContent, /Saved read-only note/);
+  privateDialog.querySelector('[data-period-ok]').click();
+  await hidden;
+  dom.window.close();
 });
 
 test('task-report ordering keeps all reports chronological and latest selection keeps one per task', () => {
@@ -297,7 +439,7 @@ test('final certified progress can close the activity and then offer milestone c
   assert.doesNotMatch(dashboard, /data-p3-complete-activity-milestone/);
 });
 
-function render(card, viewerRole = 'ConsultantPM', verificationData = { verifications: [], rework: [] }) {
+function render(card, viewerRole = 'ConsultantPM', verificationData = { verifications: [], rework: [] }, selectedTab = 'overview') {
   const context = {
     window: { currentUserRole: viewerRole, currentUserId: 8 },
     isWCLeader: () => true,
@@ -308,8 +450,8 @@ function render(card, viewerRole = 'ConsultantPM', verificationData = { verifica
   vm.createContext(context);
   vm.runInContext(source, context);
   return vm.runInContext(
-    `_peActivityCardHtml(__card, __verificationData, 'overview')`,
-    Object.assign(context, { __card: card, __verificationData: verificationData }),
+    `_peActivityCardHtml(__card, __verificationData, __selectedTab)`,
+    Object.assign(context, { __card: card, __verificationData: verificationData, __selectedTab: selectedTab }),
   );
 }
 
@@ -454,6 +596,36 @@ test('activity tabs expose Verify only for milestone-driving activity with a pen
   assert.match(client, /<div class="pe-label">Certified<\/div>/);
   assert.match(client, /No certificate update yet/);
   assert.doesNotMatch(client, /Claimed 65%|Private task|Private report|data-pe-tab="tasks"/);
+});
+
+test('verification actions are limited to users who can review or request them', () => {
+  const activityCard = {
+    viewer_side: 'Consultant',
+    activity: { id: 1, title: 'Foundation', side: 'Contractor', drives_milestone: true, activity_type: 'percentage' },
+    tasks: [],
+    progress_reports: [],
+  };
+  const consultantHistory = render(activityCard, 'ConsultantPM', {
+    verifications: [{ id: 24, status: 'verified', kind: 'progress' }],
+    rework: [],
+  });
+  assert.match(consultantHistory, /data-pe-tab="verify-work"/);
+  assert.doesNotMatch(consultantHistory, />Request review</);
+  const consultantReviewing = render(activityCard, 'ConsultantPM', {
+    verifications: [{ id: 25, status: 'pending', kind: 'progress' }],
+    rework: [],
+  }, 'verify-work');
+  assert.match(consultantReviewing, /data-pe-tab="verify-work" aria-selected="true"/);
+  assert.doesNotMatch(consultantReviewing, />Review requests \(1\)</);
+
+  const clientCard = render({ ...activityCard, viewer_side: 'Client' }, 'ClientPM');
+  assert.doesNotMatch(clientCard, /data-pe-tab="verify-work"|data-pe-tab="certification"|Review requests|Request review/);
+
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /currentSide === 'Contractor' \|\| currentSide === 'Consultant'[\s\S]*?actions\.appendChild\(pending\)/);
+  const milestoneOpen = dashboard.slice(dashboard.indexOf('window._openMilestoneActivityReport ='), dashboard.indexOf('window.openMilestoneDeepLink ='));
+  assert.match(milestoneOpen, /\[data-pe-pane="overview"\]/);
+  assert.match(milestoneOpen, /document\.querySelector\([\s\S]*?\[data-pe-tab="overview"\][\s\S]*?\)\?\.click\(\)/);
 });
 
 test('consultant can revise a certificate to rejection, and rejected revisions cannot be revised again', () => {

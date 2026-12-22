@@ -33,14 +33,25 @@ This repository contains the backend application and the activity, task, report,
    `migrations/2026-11-11-report-supporting-attachments.sql`, then
    `migrations/2026-11-12-wc-report-edit-delete.sql`, then
    `migrations/2026-11-12-activity-report.sql`, then
+   `migrations/2026-11-13-wc-general-supporting-attachments.sql`, then
+   `migrations/2026-11-14-record-list-pagination-indexes.sql` (run outside a transaction), then
+   `migrations/2026-11-14-standalone-tasks-after-activity-delete.sql`, then
+   `migrations/2026-11-22-control-reports-folder.sql`, then
    `migrations/2026-11-25-wc-progress-review.sql`, then
-   `migrations/2026-12-13-milestone-progress-permissions.sql`.
+   `migrations/2026-12-03-structured-planned-resources-only.sql`, then
+   `migrations/2026-12-13-milestone-progress-permissions.sql`, then
+   `migrations/2026-12-15-activity-custom-reports.sql`, then
+   `migrations/2026-12-15-milestone-driving-activities.sql`, then
+   `migrations/2026-12-16-custom-progress-reporting.sql`, then
+   `migrations/2026-12-22-activity-period-reports.sql`.
 3. Look at the notice printed by the first migration. It says how many tasks were moved under "General works (migrated)" and how many activities became the percentage type.
 4. Only when the copy looks right, apply the same migration sequence to the real database.
 
 What the first migration does to existing data: tasks without an activity go under one "General works (migrated)" activity per project and side. Activities that already have tasks become the percentage type. Task weights and milestone weights start equal. Task and activity progress are recalculated from approved reports only (weighted, no more averages). Existing contractor activities start at 0% certified. The fifth migration allows new Work Center tasks without a parent activity and stores their own progress type, target, unit, or stages. The sixth adds opt-in activity-plan sharing, progress-limited snags, auditable revisions of certification decisions, and consultant milestone-progress requests; the later milestone-permissions migration lets consultants grant or revoke contractor entry for one requested milestone or all eligible remaining manual milestones. Decisions are editable and audited; previously entered progress is retained when permission is revoked. The seventh adds task queries, the eighth links questions to reports, and the ninth adds task-card details, report metadata and photos, offline-safe report retries, and task reminders. The tenth creates `card_attachments` for ordinary, untyped task/activity-card files. The eleventh adds opt-in report-detail sharing for consultant verification requests; the twelfth adds `verification_reads` to track first access by consultant reviewers. The thirteenth creates `work_center_report_attachments` for team-member progress-report supporting files: choose an evidence title before selecting files, use multiple groups for different titles, and enter a custom title for Other. The fourteenth adds report-file resource types, used when loading task report details. The two report upload controls are Photos and Supporting attachments; the previous single-file Attachment control is not used for new reports. Task and activity creation retain ordinary multiple-file uploads without evidence-type selectors. The uploader's original filename is stored and shown. `GET /api/verifications/history` lists earlier (decided or withdrawn) requests with search and an outcome filter.
 
 When creating a verification request, the contractor selects individual report photos and supporting attachments to share. Photos have small previews in the selector. Only selected files from approved reports on or before the cut-off date are frozen into that request; unselected files stay private. The separate `share_evidence` checkbox opts in to report details (work description, quantities and resources), not to automatic photo or attachment sharing. Member identities and private notes are not shared.
+
+The 2026-12-22 activity-period migration stores dated report notes and records the last editor with a role-specific identity foreign key. Period notes are visible only to members of the activity-owning side; leaders on that side can edit them. The activity report endpoint accepts `from` and `to` for approved-work totals, including period resource quantity and hours. Apply the migration before deploying the matching dashboard.
 
 ## Step 2: run the tests
 

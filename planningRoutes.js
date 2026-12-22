@@ -27,6 +27,11 @@ const activity = (function () {
 
 
 const isDate = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) && !Number.isNaN(Date.parse(String(v)));
+const isStrictDate = (value) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
 // pg returns DATE columns as local-midnight Date objects: format them without shifting the day
 const dateOnly = (v) => {
   if (v instanceof Date) return `${v.getFullYear()}-${String(v.getMonth() + 1).padStart(2, '0')}-${String(v.getDate()).padStart(2, '0')}`;
@@ -382,6 +387,34 @@ function registerActivityRoutes(app, deps) {
   const { pool, authenticateToken, upload, requireProjectLifecycleWrite, wcSide, isWCLeader } = deps;
   const attachmentFiles = (req) => req.files?.attachments || [];
   const legacyFile = (req) => req.files?.linked_file?.[0] || null;
+  const periodActorColumns = {
+    Contractor: 'updated_by_contractor_id',
+    ContractorPM: 'updated_by_contractor_pm_id',
+    Consultant: 'updated_by_consultant_id',
+    ConsultantPM: 'updated_by_consultant_pm_id',
+  };
+  const periodFields = ['summary', 'delivered', 'incidents', 'recovery', 'changes', 'next'];
+  const periodReportAccess = async (projectId, activityId, userId, role) => {
+    if (!(await isMember(deps, projectId, userId, role)))
+      throw new HttpError(403, 'You are not a member of this project.');
+    const activity = (await pool.query(
+      `SELECT id, project_id, side FROM planning_execution WHERE id = $1 AND project_id = $2`,
+      [activityId, projectId])).rows[0];
+    if (!activity) throw new HttpError(404, 'Activity not found.');
+    let viewerSide = wcSide(role);
+    if (role === 'TeamMember') {
+      const membership = await pool.query(
+        `SELECT assigned_part FROM team_member_assignments
+         WHERE project_id = $1 AND team_member_id = $2 AND assigned_part = $3 LIMIT 1`,
+        [projectId, userId, activity.side]);
+      viewerSide = membership.rows[0]?.assigned_part || null;
+    }
+    if (!viewerSide || viewerSide === 'Client' || viewerSide !== activity.side)
+      throw new HttpError(404, 'Period report not found.');
+    return {
+      canEdit: !!periodActorColumns[role] && isWCLeader(role) && wcSide(role) === activity.side,
+    };
+  };
 
   async function saveAttachments(db, files, { projectId, entityType, entityId, userId, role }, uploads, retainImmediately = false) {
     const saved = [];
@@ -805,6 +838,90 @@ function registerActivityRoutes(app, deps) {
       }
     });
 
+  app.get('/api/planning-execution/:activityId/period-report', authenticateToken, async (req, res) => {
+    try {
+      const { user_id: userId, role } = req.user;
+      const projectId = parseInt(req.query.projectId, 10);
+      const activityId = parseInt(req.params.activityId, 10);
+      const from = String(req.query.from || '');
+      const to = String(req.query.to || '');
+      if (!projectId || !activityId) throw new HttpError(400, 'projectId and activityId are required.');
+      if (!isStrictDate(from) || !isStrictDate(to) || to < from)
+        throw new HttpError(400, 'Choose a valid period with an end date on or after the start date.');
+      const access = await periodReportAccess(projectId, activityId, userId, role);
+      const row = (await pool.query(
+        `SELECT period_from, period_to, summary, delivered, incidents, recovery, changes, next_plan, updated_at
+         FROM activity_period_reports
+         WHERE activity_id = $1 AND project_id = $2 AND period_from = $3 AND period_to = $4`,
+        [activityId, projectId, from, to])).rows[0];
+      return res.json({
+        can_edit: access.canEdit,
+        report: row ? {
+          from: dateOnly(row.period_from), to: dateOnly(row.period_to),
+          summary: row.summary || '', delivered: row.delivered || '', incidents: row.incidents || '',
+          recovery: row.recovery || '', changes: row.changes || '', next: row.next_plan || '',
+          updated_at: row.updated_at,
+        } : null,
+      });
+    } catch (err) { return fail(res, err, 'GET /api/planning-execution/:activityId/period-report:'); }
+  });
+
+  app.put('/api/planning-execution/:activityId/period-report', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+      try {
+        const { user_id: userId, role } = req.user;
+        const projectId = parseInt(req.query.projectId, 10);
+        const activityId = parseInt(req.params.activityId, 10);
+        const from = String(req.body?.from || '');
+        const to = String(req.body?.to || '');
+        if (!projectId || !activityId) throw new HttpError(400, 'projectId and activityId are required.');
+        if (!isStrictDate(from) || !isStrictDate(to) || to < from)
+          throw new HttpError(400, 'Choose a valid period with an end date on or after the start date.');
+        const access = await periodReportAccess(projectId, activityId, userId, role);
+        if (!access.canEdit) throw new HttpError(403, 'Only a leader of this activity’s side can edit its period report.');
+        const values = periodFields.map((field) => {
+          const value = req.body?.[field];
+          if (value != null && typeof value !== 'string')
+            throw new HttpError(400, `${field} must be text.`);
+          const text = String(value || '').trim();
+          if (text.length > 4000) throw new HttpError(400, `${field} cannot exceed 4000 characters.`);
+          return text;
+        });
+        const actorColumns = Object.values(periodActorColumns);
+        const actorValues = actorColumns.map((column) =>
+          column === periodActorColumns[role] ? userId : null);
+        const saved = (await pool.query(
+          `INSERT INTO activity_period_reports
+             (project_id, activity_id, period_from, period_to, summary, delivered, incidents, recovery, changes, next_plan,
+              updated_by, updated_by_role, updated_by_contractor_id, updated_by_contractor_pm_id,
+              updated_by_consultant_id, updated_by_consultant_pm_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+           ON CONFLICT (activity_id, period_from, period_to) DO UPDATE
+             SET project_id = EXCLUDED.project_id,
+                 summary = EXCLUDED.summary, delivered = EXCLUDED.delivered, incidents = EXCLUDED.incidents,
+                 recovery = EXCLUDED.recovery, changes = EXCLUDED.changes, next_plan = EXCLUDED.next_plan,
+                 updated_by = EXCLUDED.updated_by, updated_by_role = EXCLUDED.updated_by_role,
+                 updated_by_contractor_id = EXCLUDED.updated_by_contractor_id,
+                 updated_by_contractor_pm_id = EXCLUDED.updated_by_contractor_pm_id,
+                 updated_by_consultant_id = EXCLUDED.updated_by_consultant_id,
+                 updated_by_consultant_pm_id = EXCLUDED.updated_by_consultant_pm_id,
+                 updated_at = NOW()
+           WHERE activity_period_reports.project_id = EXCLUDED.project_id
+           RETURNING period_from, period_to, summary, delivered, incidents, recovery, changes, next_plan, updated_at`,
+          [projectId, activityId, from, to, ...values, userId, role, ...actorValues])).rows[0];
+        if (!saved) throw new HttpError(409, 'The period report could not be saved for this project.');
+        return res.json({
+          can_edit: true,
+          report: {
+            from: dateOnly(saved.period_from), to: dateOnly(saved.period_to),
+            summary: saved.summary || '', delivered: saved.delivered || '', incidents: saved.incidents || '',
+            recovery: saved.recovery || '', changes: saved.changes || '', next: saved.next_plan || '',
+            updated_at: saved.updated_at,
+          },
+        });
+      } catch (err) { return fail(res, err, 'PUT /api/planning-execution/:activityId/period-report:'); }
+    });
+
   // One report for the Overview screen and the PDF. A past certificate returns its frozen copy.
   app.get('/api/planning-execution/:activityId/activity-report', authenticateToken, async (req, res) => {
     try {
@@ -812,8 +929,13 @@ function registerActivityRoutes(app, deps) {
       const projectId = parseInt(req.query.projectId, 10);
       const activityId = parseInt(req.params.activityId, 10);
       const verificationId = req.query.verificationId ? parseInt(req.query.verificationId, 10) : null;
+      const periodFrom = req.query.from == null ? null : String(req.query.from);
+      const periodTo = req.query.to == null ? null : String(req.query.to);
       if (!projectId) throw new HttpError(400, 'projectId is required.');
       if (!activityId) throw new HttpError(400, 'activityId is required.');
+      if ((periodFrom == null) !== (periodTo == null)
+        || (periodFrom != null && (!isStrictDate(periodFrom) || !isStrictDate(periodTo) || periodTo < periodFrom)))
+        throw new HttpError(400, 'Choose a valid period with an end date on or after the start date.');
       if (!(await isMember(deps, projectId, userId, role)))
         throw new HttpError(403, 'You are not a member of this project.');
 
@@ -849,10 +971,14 @@ function registerActivityRoutes(app, deps) {
           `SELECT report_snapshot, decided_at FROM activity_verifications WHERE id = $1 AND activity_id = $2`,
           [verificationId, activityId])).rows[0];
         if (!v) throw new HttpError(404, 'Certificate not found.');
-        report = v.report_snapshot || null;
+        if (!periodFrom) report = v.report_snapshot || null;
         asOfDate = v.decided_at ? dateOnly(v.decided_at) : null;
       }
-      if (!report) report = await buildActivityReport(pool, { activity, asOfDate });
+      if (!report) report = await buildActivityReport(pool, {
+        activity,
+        asOfDate: periodTo || asOfDate,
+        period: periodFrom ? { from: periodFrom, to: periodTo } : null,
+      });
 
       let pendingReports = null;
       if (mode === 'own' && !verificationId) {
