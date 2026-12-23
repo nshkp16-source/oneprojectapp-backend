@@ -889,7 +889,8 @@ function registerActivityRoutes(app, deps) {
   });
 
   app.put('/api/planning-execution/:activityId/plan', authenticateToken,
-    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'report_template', maxCount: 1 }]),
+    upload.fields([{ name: 'linked_file', maxCount: 1 }, { name: 'report_template', maxCount: 1 },
+      { name: 'attachments', maxCount: 20 }]),
     requireProjectLifecycleWrite, async (req, res) => {
     let client;
     const uploads = createCloudinaryUploadTracker(deps);
@@ -1032,6 +1033,9 @@ function registerActivityRoutes(app, deps) {
         await syncActivityPlannedResources(
           client, projectId, activityId, parsePlannedResources(req.body.planned_resources));
       }
+      if (attachmentFiles(req).length) await saveAttachments(client, attachmentFiles(req), {
+        projectId, entityType: 'planning_activity', entityId: activityId, userId, role,
+      }, uploads);
 
       if (measured && tasks.length) {
         for (const task of tasks) {

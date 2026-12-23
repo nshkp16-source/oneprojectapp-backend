@@ -9,6 +9,7 @@ import { JSDOM } from 'jsdom';
 // arrays made inside the simulated browser have another prototype, so compare plain copies
 const same = (actual, expected) => assert.deepStrictEqual(JSON.parse(JSON.stringify(actual)), expected);
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
+const planningRoutes = fs.readFileSync(new URL('./planningRoutes.js', import.meta.url), 'utf8');
 const startMarker = '// ===== Activity form v2:';
 const codeStart = html.indexOf(startMarker);
 const codeEnd = html.indexOf('</script>', codeStart);
@@ -130,6 +131,38 @@ test('PDF activity format uses two steps and requires its activity document befo
   assert.equal(s.state().page, 2);
   assert.equal(s.$('pe2-step-status').textContent, 'Step 2 of 2');
   assert.equal(s.$('pe2-title').value, 'Custom activity');
+});
+
+test('editing an activity shows supporting uploads before the report template and submits new files', async () => {
+  const s = setup();
+  await s.open();
+  vm.runInContext(`_pe2.reportMode = 'pdf';
+    _pe2.editingActivity = { activity: {
+      id: 8, report_mode: 'pdf', activity_type: 'percentage',
+      title: 'Custom activity', start_date: '2026-03-01', end_date: '2026-04-30'
+    }};
+    document.body.innerHTML = _pe2FormHtml();
+    _pe2Wire();`, s.ctx);
+
+  const attachmentsBox = s.$('pe2-attachments-box');
+  const templateBox = s.$('pe2-report-template-wrap');
+  assert.notEqual(attachmentsBox.style.display, 'none');
+  assert.ok(attachmentsBox.compareDocumentPosition(templateBox) & s.w.Node.DOCUMENT_POSITION_FOLLOWING);
+
+  const supportFile = new s.w.File(['support'], 'Supporting specification.pdf', { lastModified: 1 });
+  Object.defineProperty(s.$('pe2-attachments'), 'files', { value: [supportFile], configurable: true });
+  s.$('pe2-attachments').dispatchEvent(new s.w.Event('change', { bubbles: true }));
+  const body = vm.runInContext('_pe2Payload(false)', s.ctx);
+  assert.deepEqual(body.getAll('attachments').map((file) => file.name), ['Supporting specification.pdf']);
+});
+
+test('activity plan updates accept and persist newly uploaded supporting attachments', () => {
+  const start = planningRoutes.indexOf("app.put('/api/planning-execution/:activityId/plan'");
+  const end = planningRoutes.indexOf('\n  // Create an activity,', start);
+  assert.ok(start >= 0 && end > start, 'activity plan update route was not found');
+  const updateRoute = planningRoutes.slice(start, end);
+  assert.match(updateRoute, /name: 'attachments', maxCount: 20/);
+  assert.match(updateRoute, /saveAttachments\(client, attachmentFiles\(req\)/);
 });
 
 test('adding tasks splits weights equally and shows targets from the planned amount', async () => {
