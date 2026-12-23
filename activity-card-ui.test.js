@@ -110,9 +110,10 @@ test('activity Overview groups task report files by task and keeps attachment na
       linked_file_name: 'Issued activity plan.pdf', linked_file_url: 'https://files.test/activity-plan.pdf',
     },
   }, 'ContractorPM');
-  assert.doesNotMatch(customMarkup, /data-pe-plan-report|Activity plan report/);
-  assert.match(customMarkup, /Activity plan document/);
+  assert.doesNotMatch(customMarkup, /data-pe-plan-report/);
+  assert.match(customMarkup, /Activity plan report/);
   assert.match(customMarkup, /Issued activity plan\.pdf/);
+  assert.match(customMarkup, /data-ev-url="https:\/\/files\.test\/activity-plan\.pdf"/);
   assert.match(customMarkup, /Supporting documents?/);
   assert.match(customMarkup, /Support note\.pdf/);
 });
@@ -131,8 +132,10 @@ test('custom-report activities show the uploaded plan document and supporting fi
     tasks: [],
     progress_reports: [],
   }, 'ContractorPM');
-  assert.doesNotMatch(markup, /data-pe-plan-report|Activity plan report/);
+  assert.doesNotMatch(markup, /data-pe-plan-report/);
+  assert.match(markup, /Activity plan report/);
   assert.match(markup, /Original plan\.pdf/);
+  assert.match(markup, /data-ev-url="https:\/\/files\.test\/original-plan\.pdf"/);
   assert.match(markup, /Supporting documents?/);
   assert.match(markup, /Supporting specification\.pdf/);
   assert.match(markup, /Activity progress report/);
@@ -489,7 +492,7 @@ test('custom activity downloads append its plan document and keep supporting doc
   }, async () => {})`, context);
   listeners['[data-activity-package-download]']();
   const choice = await pending;
-  assert.match(body.innerHTML, /Activity plan document/);
+  assert.match(body.innerHTML, /Activity plan report/);
   assert.match(body.innerHTML, /Supporting documents \(1\)/);
   assert.deepEqual([...choice.baseItems].map((item) => item.file_name), ['Original activity plan.pdf']);
   assert.deepEqual([...choice.otherFiles].map((file) => file.file_name), ['Supporting file.pdf', 'Task evidence.txt']);
