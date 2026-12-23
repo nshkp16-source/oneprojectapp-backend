@@ -78,6 +78,9 @@ test('activity Overview groups task report files by task and keeps attachment na
       id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage', report_mode: 'system',
       start_date: '2026-12-01', end_date: '2026-12-31',
     },
+    attachments: [
+      { id: 1, file_name: 'Support note.pdf', file_url: 'https://files.test/support-note.pdf', mime_type: 'application/pdf' },
+    ],
     tasks: [{ id: 1, title: 'Formwork' }, { id: 2, title: 'Reinforcement' }],
     progress_reports: [
       { id: 10, task_id: 1, task_title: 'Formwork', report_date: '2026-12-08', submitted_at: '2026-12-08T09:00:00Z', attachment_name: 'formwork-first.pdf', attachment_url: 'https://files.test/formwork-first.pdf' },
@@ -102,25 +105,57 @@ test('activity Overview groups task report files by task and keeps attachment na
 
   const customMarkup = render({
     ...card,
-    activity: { ...card.activity, report_mode: 'pdf' },
+    activity: {
+      ...card.activity, report_mode: 'pdf',
+      linked_file_name: 'Issued activity plan.pdf', linked_file_url: 'https://files.test/activity-plan.pdf',
+    },
   }, 'ContractorPM');
   assert.doesNotMatch(customMarkup, /data-pe-plan-report|Activity plan report/);
+  assert.match(customMarkup, /Activity plan document/);
+  assert.match(customMarkup, /Issued activity plan\.pdf/);
   assert.match(customMarkup, /Supporting documents?/);
+  assert.match(customMarkup, /Support note\.pdf/);
 });
 
-test('custom-report activities do not offer the system-generated activity plan PDF', () => {
+test('custom-report activities show the uploaded plan document and supporting files, not a generated plan', () => {
   const markup = render({
     viewer_side: 'Contractor',
     activity: {
       id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage',
       report_mode: 'pdf', start_date: '2026-12-01', end_date: '2026-12-31',
+      linked_file_name: 'Original plan.pdf', linked_file_url: 'https://files.test/original-plan.pdf',
     },
+    attachments: [
+      { id: 2, file_name: 'Supporting specification.pdf', file_url: 'https://files.test/specification.pdf', mime_type: 'application/pdf' },
+    ],
     tasks: [],
     progress_reports: [],
   }, 'ContractorPM');
   assert.doesNotMatch(markup, /data-pe-plan-report|Activity plan report/);
-  assert.match(markup, /Activity progress report/);
+  assert.match(markup, /Original plan\.pdf/);
   assert.match(markup, /Supporting documents?/);
+  assert.match(markup, /Supporting specification\.pdf/);
+  assert.match(markup, /Activity progress report/);
+});
+
+test('system activities offer the activity plan report and supporting documents', () => {
+  const markup = render({
+    viewer_side: 'Contractor',
+    activity: {
+      id: 6, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage',
+      report_mode: 'system', start_date: '2026-12-01', end_date: '2026-12-31',
+      linked_file_name: 'Extra reference.pdf', linked_file_url: 'https://files.test/reference.pdf',
+    },
+    attachments: [
+      { id: 3, file_name: 'System support.pdf', file_url: 'https://files.test/system-support.pdf', mime_type: 'application/pdf' },
+    ],
+    tasks: [],
+    progress_reports: [],
+  }, 'ContractorPM');
+  assert.match(markup, /data-pe-plan-report/);
+  assert.match(markup, /Supporting documents?/);
+  assert.match(markup, /Extra reference\.pdf/);
+  assert.match(markup, /System support\.pdf/);
 });
 
 test('milestone permission requests expose consultant decisions and gated contractor entry', () => {
@@ -385,7 +420,10 @@ test('activity download defaults to the plan and the latest report for each task
   const context = {
     _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
     escapeHtml: (value) => String(value),
-    _dcModal: () => ({ body, foot, close() {} }),
+    _dcModal: (_title, html) => {
+      body.innerHTML = html;
+      return { body, foot, close() {} };
+    },
   };
   vm.createContext(context);
   vm.runInContext(source, context);
@@ -405,6 +443,56 @@ test('activity download defaults to the plan and the latest report for each task
   assert.deepEqual([...choice.appendItems].map((item) => item.file_name), [
     'New formwork.pdf', 'New formwork annex.pdf', 'Reinforcement.pdf',
   ]);
+});
+
+test('custom activity downloads append its plan document and keep supporting documents distinct', async () => {
+  const listeners = {};
+  const modes = [
+    { value: 'latest', checked: true, addEventListener() {} },
+    { value: 'all', checked: false, addEventListener() {} },
+    { value: 'choose', checked: false, addEventListener() {} },
+  ];
+  const body = {
+    innerHTML: '',
+    querySelectorAll(selector) {
+      return selector === '[name="activity-task-report-mode"]' ? modes : [];
+    },
+    querySelector(selector) {
+      return ['[data-activity-include-plan]', '[data-activity-include-supporting]', '[data-activity-include-other]']
+        .includes(selector) ? { checked: true } : null;
+    },
+  };
+  const foot = {
+    querySelector(selector) {
+      return { addEventListener: (_event, handler) => { listeners[selector] = handler; } };
+    },
+  };
+  const context = {
+    _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
+    escapeHtml: (value) => String(value),
+    _dcModal: (_title, html) => {
+      body.innerHTML = html;
+      return { body, foot, close() {} };
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  const pending = vm.runInContext(`_peActivityReportPackage({
+    activity: { report_mode: 'pdf', planned_pdf: {
+      file_name: 'Original activity plan.pdf', file_url: 'https://files.test/activity.pdf'
+    }},
+    attachments: [
+      { scope: 'activity', file_name: 'Supporting file.pdf', file_url: 'https://files.test/support.pdf' },
+      { scope: 'task', file_name: 'Task evidence.txt', file_url: 'https://files.test/task.txt' }
+    ],
+    completed_report_pdfs: [], daily_log: []
+  }, async () => {})`, context);
+  listeners['[data-activity-package-download]']();
+  const choice = await pending;
+  assert.match(body.innerHTML, /Activity plan document/);
+  assert.match(body.innerHTML, /Supporting documents \(1\)/);
+  assert.deepEqual([...choice.baseItems].map((item) => item.file_name), ['Original activity plan.pdf']);
+  assert.deepEqual([...choice.otherFiles].map((file) => file.file_name), ['Supporting file.pdf', 'Task evidence.txt']);
 });
 
 test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {

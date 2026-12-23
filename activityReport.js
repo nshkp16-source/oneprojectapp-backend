@@ -348,6 +348,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
     activity: {
       id: activity.id, title: activity.title, description: activity.description || '', done_when: activity.done_when || '',
       status: activity.status, side: activity.side, activity_type: activity.activity_type,
+      report_mode: activity.report_mode || 'system',
       start_date: dateOnly(activity.start_date), end_date: dateOnly(activity.end_date),
       planned_quantity: plannedQty, unit: activity.unit || '', milestone,
       milestone_weight_pct: toNum(activity.milestone_weight_pct),

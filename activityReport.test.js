@@ -57,6 +57,7 @@ test('activity report calculates approved quantities and resources as of the sel
   assert.equal(report.resources.rows[0].period_used_hours, 2);
   assert.equal(report.resources.rows[0].used_quantity, 7);
   assert.equal(report.resources.rows[0].used_hours, 3);
+  assert.equal(report.activity.report_mode, 'system');
   assert.deepEqual(report.delays, [{
     date: '2026-01-10', cause: 'weather', days: 1, text: 'Rain', task_title: 'Concrete pour',
   }]);
@@ -103,6 +104,7 @@ test('activity report rolls task events up without counting unapproved progress'
   const report = await buildActivityReport(pool, {
     activity: {
       id: 8, project_id: 2, title: 'Concrete work', side: 'Contractor', activity_type: 'quantity',
+      report_mode: 'pdf',
       planned_quantity: 10, unit: 'm3', start_date: '2026-03-01', end_date: '2026-04-01',
       status: 'in_progress', progress_pct: 0, certified_progress_pct: 0,
     },
@@ -110,6 +112,7 @@ test('activity report rolls task events up without counting unapproved progress'
     period: { from: '2026-03-01', to: '2026-03-31' },
   });
 
+  assert.equal(report.activity.report_mode, 'pdf');
   assert.equal(report.quantities.claimed, 2);
   assert.equal(report.daily_log.length, 1);
   assert.equal(report.delays.length, 1);
