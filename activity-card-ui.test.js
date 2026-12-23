@@ -75,7 +75,7 @@ test('activity Overview groups task report files by task and keeps attachment na
     viewer_side: 'Contractor',
     can_edit_activity: true,
     activity: {
-      id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage',
+      id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage', report_mode: 'system',
       start_date: '2026-12-01', end_date: '2026-12-31',
     },
     tasks: [{ id: 1, title: 'Formwork' }, { id: 2, title: 'Reinforcement' }],
@@ -88,6 +88,7 @@ test('activity Overview groups task report files by task and keeps attachment na
   const markup = render(card, 'ContractorPM');
   assert.match(markup, /Activity overview/);
   assert.match(markup, /Activity progress report/);
+  assert.match(markup, /data-pe-plan-report/);
   assert.match(markup, /Planned activity document/);
   assert.match(markup, /class="rc-btn pe-report-download" data-pe-download-report/);
   assert.match(markup, /Task 1: Formwork/);
@@ -98,6 +99,28 @@ test('activity Overview groups task report files by task and keeps attachment na
   assert.doesNotMatch(markup, /Add custom report|data-pe-custom-report-form/);
   assert.doesNotMatch(markup, /data-pe-files-fold/);
   assert.doesNotMatch(markup, /<strong[^>]*>[^<]*formwork-first\.pdf/);
+
+  const customMarkup = render({
+    ...card,
+    activity: { ...card.activity, report_mode: 'pdf' },
+  }, 'ContractorPM');
+  assert.doesNotMatch(customMarkup, /data-pe-plan-report|Activity plan report/);
+  assert.match(customMarkup, /Planned activity document/);
+});
+
+test('custom-report activities do not offer the system-generated activity plan PDF', () => {
+  const markup = render({
+    viewer_side: 'Contractor',
+    activity: {
+      id: 5, title: 'Ground floor slab', side: 'Contractor', activity_type: 'percentage',
+      report_mode: 'pdf', start_date: '2026-12-01', end_date: '2026-12-31',
+    },
+    tasks: [],
+    progress_reports: [],
+  }, 'ContractorPM');
+  assert.doesNotMatch(markup, /data-pe-plan-report|Activity plan report/);
+  assert.match(markup, /Activity progress report/);
+  assert.match(markup, /Planned activity document/);
 });
 
 test('milestone permission requests expose consultant decisions and gated contractor entry', () => {

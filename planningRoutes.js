@@ -481,6 +481,7 @@ function registerActivityRoutes(app, deps) {
 
       const activity = (await pool.query(
         `SELECT id, project_id, side, creator_id, creator_role, created_at, milestone_name, title, description, start_date, end_date,
+                report_mode,
                 planned_quantity, unit, status, activity_type, done_when, progress_pct,
                 certified_progress_pct, certified_at, baseline_milestone_id, additional_milestone_id,
                 drives_milestone, milestone_weight_pct, actual_end, linked_file_name,
