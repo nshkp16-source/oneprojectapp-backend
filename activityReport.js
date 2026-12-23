@@ -61,7 +61,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
       `SELECT p.id, p.task_id, w.title AS task_title, p.report_date, p.submitted_at, p.work_done, p.quantity_done,
               p.quantity_failed, p.stage_id, p.progress_pct, p.validation_status, p.issues, p.notes, p.weather,
               p.delay_cause, p.delay_note, p.delay_days, p.safety_note, p.next_plan,
-              p.attachment_name, p.attachment_url, p.id AS report_id,
+              p.site_events, p.attachment_name, p.attachment_url, p.id AS report_id,
               tm.display_name, tm.email,
               COALESCE((SELECT json_agg(json_build_object('file_name', ph.file_name, 'file_url', ph.file_url,
                           'captured_at', ph.captured_at) ORDER BY ph.seq)
@@ -77,7 +77,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
        FROM workspace_work_center_progress p
        JOIN workspace_work_center w ON w.id = p.task_id
        JOIN team_members tm ON tm.id = p.member_id
-       WHERE w.activity_id = $1 AND p.validation_status = 'approved'
+       WHERE w.activity_id = $1 AND p.validation_status <> 'voided'
        ORDER BY p.report_date, p.submitted_at, p.id`, [activityId]),
     pool.query(
       `SELECT COUNT(*) FILTER (WHERE p.validation_status = 'approved')::int AS approved,
@@ -134,7 +134,13 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
   ]);
 
   const cutoff = asOfDate ? dateOnly(asOfDate) : null;
-  const approved = reports.rows.filter((r) => !cutoff || dateOnly(r.report_date) <= cutoff);
+  const reportRowsAsOf = reports.rows.filter((r) => !cutoff || dateOnly(r.report_date) <= cutoff);
+  const approved = reportRowsAsOf.filter((r) => r.validation_status === 'approved');
+  const eventsOf = (report) => Array.isArray(report.site_events)
+    ? report.site_events
+    : typeof report.site_events === 'string'
+      ? (() => { try { const parsed = JSON.parse(report.site_events); return Array.isArray(parsed) ? parsed : null; } catch { return null; } })()
+      : null;
   const certificatesAsOf = certificates.rows.filter((c) =>
     !cutoff || dateOnly(c.cut_off_date || c.decided_at) <= cutoff);
 
@@ -194,6 +200,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
       report_mode: tasks.rows.find((task) => Number(task.id) === Number(r.task_id))?.effective_report_mode || 'system',
       resources: r.resources || [],
       photos: r.photos || [],
+      site_events: eventsOf(r) || [],
     };
   });
 
@@ -262,6 +269,8 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
   }
   const delays = [];
   const safety = [];
+  const deliveries = [];
+  const instructions = [];
   let nextPlan = null;
   for (const r of approved) {
     const date = dateOnly(r.report_date);
@@ -278,11 +287,44 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
         files.push({ scope: 'task', task_id: r.task_id, task_title: r.task_title, date, file_name: f.file_name, file_url: f.file_url, type: f.type || 'Report' });
       }
     }
-    if (r.delay_cause || toNum(r.delay_days) > 0) {
-      delays.push({ date, cause: r.delay_cause || 'other', days: toNum(r.delay_days), text: r.delay_note || r.issues || '', task_title: r.task_title });
+    const siteEvents = eventsOf(r);
+    if (siteEvents) {
+      for (const event of siteEvents) {
+        if (event.type === 'delay') {
+          delays.push({
+            date, cause: event.cause || 'other', days: toNum(r.delay_days),
+            text: event.details || '', task_title: r.task_title,
+          });
+        } else if (event.type === 'delivery') {
+          deliveries.push({
+            date, material: event.material, quantity: toNum(event.quantity), unit: event.unit || '',
+            task_title: r.task_title,
+          });
+        } else if (event.type === 'instruction') {
+          instructions.push({
+            date, details: event.details || '', issued_by: event.issued_by || '',
+            task_title: r.task_title,
+          });
+        }
+      }
+    } else if (r.delay_cause || toNum(r.delay_days) > 0) {
+      delays.push({
+        date, cause: r.delay_cause || 'other', days: toNum(r.delay_days),
+        text: r.delay_note || r.issues || '', task_title: r.task_title,
+      });
     }
     if (r.safety_note) safety.push({ date, note: r.safety_note });
     if (r.next_plan) nextPlan = r.next_plan;
+  }
+  for (const r of reportRowsAsOf) {
+    for (const event of eventsOf(r) || []) {
+      if (event.type === 'incident') {
+        safety.push({
+          date: dateOnly(r.report_date), note: event.details, task_title: r.task_title,
+          kind: 'incident', status: r.validation_status, report_id: r.id,
+        });
+      }
+    }
   }
 
   // ── certificates and what still needs verification ────────────────────────
@@ -336,7 +378,7 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
       hold_points: stages.rows.filter((stage) => Number(stage.task_id) === Number(t.id) && stage.is_hold_point)
         .map((stage) => stage.title),
     })),
-    completed_report_pdfs: reports.rows
+    completed_report_pdfs: approved
       .filter((r) => r.attachment_url && /\.pdf(?:$|[?#])/i.test(String(r.attachment_name || r.attachment_url)))
       .map((r) => ({
         report_id: r.report_id, task_id: r.task_id, task_title: r.task_title,
@@ -357,6 +399,8 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
     },
     delays,
     safety,
+    deliveries,
+    instructions,
     photos,
     attachments: files,
     site_photos: milestoneMeta.rows.map((p) => ({ file_name: p.file_name, file_url: p.cloudinary_url, uploaded_at: dateOnly(p.uploaded_at) })),

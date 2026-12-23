@@ -43,7 +43,8 @@ This repository contains the backend application and the activity, task, report,
    `migrations/2026-12-15-activity-custom-reports.sql`, then
    `migrations/2026-12-15-milestone-driving-activities.sql`, then
    `migrations/2026-12-16-custom-progress-reporting.sql`, then
-   `migrations/2026-12-22-activity-period-reports.sql`.
+   `migrations/2026-12-22-activity-period-reports.sql`, then
+   `migrations/2026-12-23-task-report-events.sql`.
 3. Look at the notice printed by the first migration. It says how many tasks were moved under "General works (migrated)" and how many activities became the percentage type.
 4. Only when the copy looks right, apply the same migration sequence to the real database.
 
@@ -51,7 +52,9 @@ What the first migration does to existing data: tasks without an activity go und
 
 When creating a verification request, the contractor selects individual report photos and supporting attachments to share. Photos have small previews in the selector. Only selected files from approved reports on or before the cut-off date are frozen into that request; unselected files stay private. The separate `share_evidence` checkbox opts in to report details (work description, quantities and resources), not to automatic photo or attachment sharing. Member identities and private notes are not shared.
 
-The 2026-12-22 activity-period migration stores dated report notes and records the last editor with a role-specific identity foreign key. Period notes are visible only to members of the activity-owning side; leaders on that side can edit them. The activity report endpoint accepts `from` and `to` for approved-work totals, including period resource quantity and hours. Apply the migration before deploying the matching dashboard.
+The 2026-12-22 activity-period migration created storage for dated narrative notes. The former period-note API and form have been removed; keep the table and existing records, and do not drop or clear them. The activity report endpoint still accepts `from` and `to` for automatically calculated progress and approved-work resource totals, including period quantity and hours. Apply the migration before deploying the matching dashboard.
+
+The 2026-12-23 task-report-events migration adds structured optional delay, incident/near-miss, material-delivery, and site-instruction details to task progress reports. Existing activity-period note records and their table are retained; the current dashboard no longer prompts for those notes. Activity progress reports aggregate task events, while progress quantities and resource totals still count approved reports only. Incident reports remain visible in the activity report while their task report is pending or rejected.
 
 ## Step 2: run the tests
 

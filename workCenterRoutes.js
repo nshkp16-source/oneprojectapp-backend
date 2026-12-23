@@ -92,6 +92,54 @@ function parseReportResources(value, assignedMembers = []) {
   });
 }
 
+function parseSiteEvents(value) {
+  if (value == null || value === '') return null;
+  let rows = value;
+  if (typeof value === 'string') {
+    try { rows = JSON.parse(value); }
+    catch { throw new HttpError(400, 'Additional report details are invalid.'); }
+  }
+  if (!Array.isArray(rows) || rows.length > 4)
+    throw new HttpError(400, 'Choose Nothing or up to four additional report items.');
+  const allowedTypes = new Set(['delay', 'incident', 'delivery', 'instruction']);
+  const delayCauses = new Set(['weather', 'materials', 'equipment', 'access', 'design', 'labor', 'other']);
+  const seen = new Set();
+  return rows.map((row) => {
+    const type = String(row?.type || '');
+    if (!allowedTypes.has(type) || seen.has(type))
+      throw new HttpError(400, 'Each additional report item must be selected only once.');
+    seen.add(type);
+    if (type === 'delay') {
+      const cause = String(row?.cause || '');
+      const details = String(row?.details || '').trim();
+      if (!delayCauses.has(cause)) throw new HttpError(400, 'Choose a valid delay cause.');
+      if (details.length > 2000) throw new HttpError(400, 'The delay action cannot exceed 2000 characters.');
+      return { type, cause, details };
+    }
+    if (type === 'incident') {
+      const details = String(row?.details || '').trim();
+      if (!details) throw new HttpError(400, 'Describe the accident or near miss.');
+      if (details.length > 2000) throw new HttpError(400, 'Incident details cannot exceed 2000 characters.');
+      return { type, details };
+    }
+    if (type === 'delivery') {
+      const material = String(row?.material || '').trim();
+      const quantity = Number(row?.quantity);
+      const unit = String(row?.unit || '').trim();
+      if (!material || material.length > 200) throw new HttpError(400, 'Enter the delivered material.');
+      if (!Number.isFinite(quantity) || quantity <= 0) throw new HttpError(400, 'Enter a delivered quantity above zero.');
+      if (!unit || unit.length > 60) throw new HttpError(400, 'Enter a valid delivery unit.');
+      return { type, material, quantity, unit };
+    }
+    const details = String(row?.details || '').trim();
+    const issuedBy = String(row?.issued_by || '').trim();
+    if (!details) throw new HttpError(400, 'Describe the site instruction or variation.');
+    if (details.length > 2000 || issuedBy.length > 200)
+      throw new HttpError(400, 'Site instruction details are too long.');
+    return { type, details, issued_by: issuedBy };
+  });
+}
+
 function parseIdList(value, label) {
   if (value == null || value === '') return [];
   let rows = value;
@@ -448,8 +496,14 @@ function registerReportRoutes(app, deps) {
       const weather = siteText(b.weather, 100, 'Weather');
       const safetyNote = siteText(b.safetyNote, 1000, 'The safety note');
       const nextPlan = siteText(b.nextPlan, 1000, 'The plan for tomorrow');
-      const delayCause = String(b.delayCause || '').trim() || null;
-      const delayNote = String(b.delayNote || '').trim();
+      const siteEvents = parseSiteEvents(b.siteEvents);
+      const delayEvent = siteEvents?.find((event) => event.type === 'delay');
+      const delayCause = siteEvents
+        ? delayEvent?.cause || null
+        : String(b.delayCause || '').trim() || null;
+      const delayNote = siteEvents
+        ? delayEvent?.details || ''
+        : String(b.delayNote || '').trim();
       const delayDaysCount = reportDelayDays(b.reportDate, task.end_date);
       if (delayCause && !['weather', 'materials', 'equipment', 'access', 'design', 'labor', 'other'].includes(delayCause))
         throw new HttpError(400, 'Choose a valid delay cause.');
@@ -518,13 +572,14 @@ function registerReportRoutes(app, deps) {
           (task_id, report_date, member_id, member_role, work_done, manpower, equipment, materials,
            progress_pct, issues, notes, attachment_name, attachment_id, attachment_url,
            quantity_done, quantity_failed, stage_id, delay_cause, delay_note, delay_days, idempotency_key,
-           weather, safety_note, next_plan)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,NULL,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+           weather, safety_note, next_plan, site_events)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,NULL,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb)
         ON CONFLICT (task_id, member_id, idempotency_key) WHERE idempotency_key IS NOT NULL
         DO NOTHING RETURNING *`,
         [taskId, b.reportDate, userId, role, String(b.workDone).trim(), b.manpower || '', b.equipment || '', b.materials || '',
          stored, b.issues || '', b.notes || '', quantityDone, quantityFailed, stageId,
-         delayCause, delayNote || null, delayDaysCount, idempotencyKey || null, weather, safetyNote, nextPlan])).rows[0];
+         delayCause, delayNote || null, delayDaysCount, idempotencyKey || null, weather, safetyNote, nextPlan,
+         siteEvents == null ? null : JSON.stringify(siteEvents)])).rows[0];
       if (!entry) {
         await client.query('ROLLBACK');
         const existing = (await pool.query(
@@ -766,8 +821,15 @@ function registerReportRoutes(app, deps) {
       const weather = siteText(b.weather, 100, 'Weather');
       const safetyNote = siteText(b.safetyNote, 1000, 'The safety note');
       const nextPlan = siteText(b.nextPlan, 1000, 'The plan for tomorrow');
-      const delayCause = String(b.delayCause || '').trim() || null;
-      const delayNote = String(b.delayNote || '').trim();
+      const hasSiteEvents = Object.hasOwn(b, 'siteEvents');
+      const siteEvents = parseSiteEvents(b.siteEvents);
+      const delayEvent = siteEvents?.find((event) => event.type === 'delay');
+      const delayCause = hasSiteEvents
+        ? delayEvent?.cause || null
+        : String(b.delayCause || '').trim() || null;
+      const delayNote = hasSiteEvents
+        ? delayEvent?.details || ''
+        : String(b.delayNote || '').trim();
       const delayDaysCount = reportDelayDays(b.reportDate, row.task_end_date);
       if (delayCause && !['weather', 'materials', 'equipment', 'access', 'design', 'labor', 'other'].includes(delayCause))
         throw new HttpError(400, 'Choose a valid delay cause.');
@@ -868,13 +930,14 @@ function registerReportRoutes(app, deps) {
              attachment_url = $11, attachment_resource_type = $12, quantity_done = $13,
              quantity_failed = $14, stage_id = $15, delay_cause = $16, delay_note = $17,
              delay_days = $18, weather = $19, safety_note = $20, next_plan = $21,
+             site_events = CASE WHEN $22 THEN $23::jsonb ELSE site_events END,
              validation_status = 'pending',
              validation_notes = NULL, validated_by = NULL, validated_by_role = NULL, validated_at = NULL
-         WHERE id = $22 RETURNING *`,
+         WHERE id = $24 RETURNING *`,
         [b.reportDate, workDone, b.manpower || '', b.equipment || '', b.materials || '', storedProgress,
           b.issues || '', b.notes || '', attachmentName, attachmentId, attachmentUrl, attachmentResourceType,
           quantityDone, quantityFailed, stageId, delayCause, delayNote || null, delayDaysCount, weather,
-          safetyNote, nextPlan, progressId])).rows[0];
+          safetyNote, nextPlan, hasSiteEvents, siteEvents == null ? null : JSON.stringify(siteEvents), progressId])).rows[0];
       await client.query(
         `DELETE FROM work_center_report_photos WHERE report_id = $1 AND NOT (id = ANY($2::bigint[]))`,
         [progressId, keepPhotoIds]);

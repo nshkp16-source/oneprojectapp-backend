@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import * as acorn from 'acorn';
 import { JSDOM } from 'jsdom';
-import { PDFDocument, StandardFonts } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
@@ -33,13 +33,13 @@ test('dashboard modal markup closes before the main layout and CSS contains no J
   assert.match(dashboard, /_peAppendReportPdfs\(pdfDoc/);
   assert.match(dashboard, /period_used_quantity/);
   assert.match(dashboard, /_peSystemTaskReportsInPeriod/);
-  assert.match(dashboard, /period-report/);
-  assert.match(dashboard, /method, url, body/);
-  assert.doesNotMatch(dashboard, /localStorage\.(?:getItem|setItem)\(key/);
-  assert.match(dashboard, /updated_at/);
+  assert.match(dashboard, /_peCurrentMonthPeriod/);
+  assert.match(dashboard, /_pePreparePeriodActivityReport/);
+  assert.doesNotMatch(dashboard, /_peAskPeriod|data-period-ok|pe-period-/);
+  assert.match(dashboard, /data-wc-site-events/);
+  assert.match(dashboard, /siteEvents/);
   assert.match(dashboard, /embedJpg/);
   assert.match(dashboard, /certificates\.map/);
-  assert.match(dashboard, /Les notes de période sont réservées/);
   assert.match(dashboard, /const drawDailyLogTable = \(\) =>/);
   assert.match(dashboard, /reportCounts\.rejected/);
   assert.match(dashboard, /validation_status === 'approved'/);
@@ -179,11 +179,11 @@ const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peAct
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
   '_peActivityReportTaskItems', '_peBuildSystemTaskReportPdf', '_peSystemTaskReportsInPeriod',
   '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
-  '_peAskPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
+  '_peCurrentMonthPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
   '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
-  '_peWorkByTaskHtml', '_wcInitReportWizard'];
+  '_peWorkByTaskHtml', '_wcUpdateSiteEvents', '_wcInitReportWizard'];
 const source = scripts.map((script) => {
   const ast = acorn.parse(script, { ecmaVersion: 'latest', sourceType: 'script' });
   return ast.body.filter((node) => node.type === 'FunctionDeclaration' && names.includes(node.id.name))
@@ -238,106 +238,80 @@ test('system task report appendix contains only approved system reports in the r
   assert.equal(generated.getPageCount(), 1);
 });
 
-test('period form reloads by date, saves through the API, and keeps edits open on save errors', async () => {
-  const dom = new JSDOM('', { url: 'http://localhost' });
-  const calls = [];
-  let failSave = true;
+test('activity Preview fetches the current-month report and opens the generated PDF directly', async () => {
+  const fetched = [];
+  const opened = [];
   const context = {
-    window: { PDFLib: { PDFDocument, StandardFonts }, _peDownloadActivityReportPdf: async () => {} },
-    document: dom.window.document,
-    localStorage: dom.window.localStorage,
-    URLSearchParams,
-    API: '/api',
-    escapeHtml: (value) => String(value).replace(/[&<>"']/g, (char) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-    })[char]),
-    _wcFetch: async (url, options = {}) => {
-      calls.push({ url, options });
-      if (options.method === 'PUT') {
-        if (failSave) return { ok: false, status: 500, json: async () => ({ error: 'Save failed.' }) };
-        return { ok: true, json: async () => ({ report: { ...JSON.parse(options.body), updated_at: '2026-03-31T12:00:00Z' } }) };
-      }
-      const params = new URL(url, 'http://localhost').searchParams;
-      return { ok: true, json: async () => ({
-        can_edit: true,
-        report: { from: params.get('from'), to: params.get('to'), summary: `Saved ${params.get('from')}` },
-      }) };
-    },
-    console,
-    setTimeout,
+    window: { PDFLib: { PDFDocument, StandardFonts, rgb }, _peDownloadActivityReportPdf: async () => {} },
   };
-  vm.createContext(context);
-  const finalScript = scripts.find((script) => script.includes('const _peExtraFields'));
-  vm.runInContext(finalScript, context);
-  const waitUntil = async (predicate) => {
-    for (let attempt = 0; attempt < 20 && !predicate(); attempt++)
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    assert.ok(predicate(), 'the expected period API request did not complete');
-  };
-
-  const periodPromise = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', true)`, context);
-  await waitUntil(() => dom.window.document.querySelector('[name="summary"]')?.value === 'Saved 2026-03-01');
-  const dialog = dom.window.document.querySelector('[role="dialog"]');
-  const from = dialog.querySelector('[name="from"]');
-  let summary = dialog.querySelector('[name="summary"]');
-  assert.equal(summary.value, 'Saved 2026-03-01');
-
-  from.value = '2026-03-10';
-  from.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
-  await waitUntil(() => dom.window.document.querySelector('[name="summary"]')?.value === 'Saved 2026-03-10');
-  summary = dialog.querySelector('[name="summary"]');
-  assert.equal(summary.value, 'Saved 2026-03-10');
-  summary.value = 'Updated period summary';
-  dialog.querySelector('[data-period-ok]').click();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(dom.window.document.querySelector('[role="dialog"]'), dialog);
-  assert.match(dialog.querySelector('[data-period-error]').textContent, /Save failed/);
-
-  failSave = false;
-  dialog.querySelector('[data-period-ok]').click();
-  const result = await periodPromise;
-  assert.equal(result.from, '2026-03-10');
-  assert.equal(result.summary, 'Updated period summary');
-  assert.equal(calls.filter((call) => call.options.method === 'PUT').length, 2);
-  dom.window.close();
+  const fetchActivityReport = async (...args) => {
+      fetched.push(args);
+      return {
+        activity: { id: 7, project_id: 2, title: 'Bridge deck', status: 'in_progress',
+          start_date: '2026-03-01', end_date: '2026-04-30', activity_type: 'quantity', milestone: null },
+        progress: { claimed_pct: 25, certified_pct: 20, planned_today_pct: 30, variance_pct: -5,
+          achieved_pace: 1, days_left: 30 },
+        quantities: { planned: 100, claimed: 25, remaining: 75, unit: 'm3' },
+        daily_log: [], tasks: [], resources: { rows: [] }, delays: [], safety: [],
+        deliveries: [], instructions: [], photos: [], certificates: [], quality: {},
+        as_of_date: new Date().toISOString().slice(0, 10), viewer: { mode: 'own' },
+      };
+    };
+  const previewPdf = new Function(
+    'window', '_peFetchActivityReport', '_safeHttpsUrl',
+    '_openAttachmentPreviewModal', '_peAppendReportPdfs',
+    `${scripts.find((script) => script.includes('const _pePdfLabels'))}; return window._peDownloadActivityReportPdf;`,
+  )(
+    context.window, fetchActivityReport, () => null,
+    (...args) => { opened.push(args); return true; }, async () => {},
+  );
+  await previewPdf({ activity: { id: 7, project_id: 2 } }, [], {
+    preview: true, activityId: 7, projectId: 2,
+  });
+  assert.equal(fetched.length, 1);
+  const period = fetched[0][3];
+  const now = new Date();
+  const date = (value) => `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  assert.equal(period.from, `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`);
+  assert.equal(period.to, date(now));
+  assert.equal(opened.length, 1);
+  assert.match(opened[0][1], /^Activity_Progress_/);
 });
 
-test('period form renders saved values read-only for non-editors and hides them from other sides', async () => {
-  const dom = new JSDOM('', { url: 'http://localhost' });
-  let getCount = 0;
-  const context = {
-    window: { PDFLib: { PDFDocument, StandardFonts }, _peDownloadActivityReportPdf: async () => {} },
-    document: dom.window.document,
-    localStorage: dom.window.localStorage,
-    URLSearchParams,
-    API: '/api',
-    escapeHtml: (value) => String(value),
-    _wcFetch: async () => {
-      getCount++;
-      return { ok: true, json: async () => ({ can_edit: false, report: { summary: 'Saved read-only note' } }) };
-    },
-    console,
-    setTimeout,
-  };
+test('task-report event choices make Nothing exclusive and reveal only selected fields', () => {
+  const dom = new JSDOM(`<section id="panel">
+    <fieldset data-wc-site-events="4">
+      <input type="checkbox" data-wc-event-type="nothing" checked>
+      <input type="checkbox" data-wc-event-type="delay">
+      <div data-wc-event-fields="delay" hidden></div>
+      <input type="checkbox" data-wc-event-type="incident">
+      <div data-wc-event-fields="incident" hidden></div>
+    </fieldset>
+  </section>`);
+  const context = { CSS: { escape: (value) => value }, document: dom.window.document };
   vm.createContext(context);
-  vm.runInContext(scripts.find((script) => script.includes('const _peExtraFields')), context);
-
-  const readOnly = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', true)`, context);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const dialog = dom.window.document.querySelector('[role="dialog"]');
-  assert.equal(dialog.querySelector('textarea[name="summary"]'), null);
-  assert.match(dialog.textContent, /Saved read-only note/);
-  dialog.querySelector('[data-period-ok]').click();
-  assert.equal((await readOnly).summary, 'Saved read-only note');
-
-  const hidden = vm.runInContext(`_peAskPeriod(7, 2, '2026-03-31', false)`, context);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const privateDialog = dom.window.document.querySelector('[role="dialog"]');
-  assert.equal(getCount, 1);
-  assert.equal(privateDialog.querySelector('[data-period-fields]'), null);
-  assert.doesNotMatch(privateDialog.textContent, /Saved read-only note/);
-  privateDialog.querySelector('[data-period-ok]').click();
-  await hidden;
+  vm.runInContext(source, context);
+  const panel = dom.window.document.getElementById('panel');
+  const fieldset = panel.querySelector('fieldset');
+  const nothing = fieldset.querySelector('[data-wc-event-type="nothing"]');
+  const delay = fieldset.querySelector('[data-wc-event-type="delay"]');
+  const incident = fieldset.querySelector('[data-wc-event-type="incident"]');
+  vm.runInContext(`_wcUpdateSiteEvents('4', document.getElementById('panel'))`, context);
+  assert.equal(nothing.checked, true);
+  assert.equal(fieldset.querySelector('[data-wc-event-fields="delay"]').hidden, true);
+  delay.checked = true;
+  vm.runInContext(`_wcUpdateSiteEvents('4', document.getElementById('panel'))`, context);
+  assert.equal(nothing.checked, false);
+  assert.equal(fieldset.querySelector('[data-wc-event-fields="delay"]').hidden, false);
+  incident.checked = true;
+  vm.runInContext(`_wcUpdateSiteEvents('4', document.getElementById('panel'))`, context);
+  assert.equal(fieldset.querySelector('[data-wc-event-fields="incident"]').hidden, false);
+  delay.checked = false;
+  incident.checked = false;
+  nothing.checked = true;
+  vm.runInContext(`_wcUpdateSiteEvents('4', document.getElementById('panel'))`, context);
+  assert.equal(nothing.checked, true);
+  assert.equal(fieldset.querySelector('[data-wc-event-fields="incident"]').hidden, true);
   dom.window.close();
 });
 

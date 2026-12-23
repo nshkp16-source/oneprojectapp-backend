@@ -100,46 +100,13 @@ test('fixture: report approved, then certify needs a note and gets a certificate
   assert.equal(row.has_snapshot, true);
 });
 
-test('period reports persist privately and period resource totals use approved reports', async () => {
+test('activity report period resource totals use approved reports', async () => {
   const approved = await q(`SELECT id FROM workspace_work_center_progress WHERE task_id=$1 AND validation_status='approved'`, [task.id]);
   await pool.query(
     `INSERT INTO work_center_report_resources
        (report_id, project_id, resource_type, name, quantity, unit, hours)
      VALUES ($1, 1, 'material', 'Concrete', 5, 'm3', 3)`,
     [approved[0].id]);
-
-  const path = `/api/planning-execution/${act.id}/period-report?projectId=1&from=2026-03-01&to=2026-03-31`;
-  const saved = await call('PUT', path, leader, {
-    from: '2026-03-01', to: '2026-03-31', summary: 'Pour completed.',
-    delivered: '5 m3 concrete', incidents: 'None', recovery: '', changes: 'Site instruction 4', next: 'Cure slab',
-  });
-  assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  assert.equal(saved.body.report.next, 'Cure slab');
-
-  const ownerView = await call('GET', path, m(102));
-  assert.equal(ownerView.status, 200, JSON.stringify(ownerView.body));
-  assert.equal(ownerView.body.can_edit, false);
-  assert.equal(ownerView.body.report.summary, 'Pour completed.');
-  assert.equal(ownerView.body.report.next, 'Cure slab');
-
-  const otherSide = await call('GET', path, cons);
-  assert.equal(otherSide.status, 404);
-  assert.equal(Object.hasOwn(otherSide.body, 'report'), false);
-  const clientView = await call('GET', path, client);
-  assert.equal(clientView.status, 404);
-  assert.equal(Object.hasOwn(clientView.body, 'report'), false);
-  const memberWrite = await call('PUT', path, m(102), {
-    from: '2026-03-01', to: '2026-03-31', summary: 'Not allowed',
-  });
-  assert.equal(memberWrite.status, 403);
-
-  const tooLong = await call('PUT', path, leader, {
-    from: '2026-03-01', to: '2026-03-31', summary: 'x'.repeat(4001),
-  });
-  assert.equal(tooLong.status, 400);
-  const invalidDate = await call('GET',
-    `/api/planning-execution/${act.id}/period-report?projectId=1&from=2026-02-31&to=2026-03-31`, leader);
-  assert.equal(invalidDate.status, 400);
 
   const periodData = await call('GET',
     `/api/planning-execution/${act.id}/activity-report?projectId=1&from=2026-03-01&to=2026-03-31`, leader);
