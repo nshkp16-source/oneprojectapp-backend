@@ -7,6 +7,7 @@ import { JSDOM } from 'jsdom';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
+const planningRoutes = fs.readFileSync(new URL('./planningRoutes.js', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
 test('dashboard modal markup closes before the main layout and CSS contains no JavaScript', () => {
   const modalStart = html.indexOf('<div id="errorFormModal"');
@@ -139,6 +140,12 @@ test('custom-report activities show the uploaded plan document and supporting fi
   assert.match(markup, /Supporting documents?/);
   assert.match(markup, /Supporting specification\.pdf/);
   assert.match(markup, /Activity progress report/);
+});
+
+test('consultant activity cards preserve report mode for choosing the correct plan preview', () => {
+  const projection = planningRoutes.match(/const visibleActivity = consultantView \? \{([\s\S]*?)\n      \} : \{/);
+  assert.ok(projection, 'consultant activity projection was not found');
+  assert.match(projection[1], /report_mode:\s*activity\.report_mode\s*\|\|\s*'system'/);
 });
 
 test('system activities offer the activity plan report and supporting documents', () => {

@@ -583,6 +583,7 @@ function registerActivityRoutes(app, deps) {
         project_id: activity.project_id,
         title: activity.title,
         side: activity.side,
+        report_mode: activity.report_mode || 'system',
         activity_type: activity.activity_type,
         start_date: activity.start_date,
         end_date: activity.end_date,
