@@ -89,7 +89,7 @@ test('activity Overview groups task report files by task and keeps attachment na
   assert.match(markup, /Activity overview/);
   assert.match(markup, /Activity progress report/);
   assert.match(markup, /data-pe-plan-report/);
-  assert.match(markup, /Planned activity document/);
+  assert.match(markup, /Supporting documents?/);
   assert.match(markup, /class="rc-btn pe-report-download" data-pe-download-report/);
   assert.match(markup, /Task 1: Formwork/);
   assert.match(markup, /Task 2: Reinforcement/);
@@ -105,7 +105,7 @@ test('activity Overview groups task report files by task and keeps attachment na
     activity: { ...card.activity, report_mode: 'pdf' },
   }, 'ContractorPM');
   assert.doesNotMatch(customMarkup, /data-pe-plan-report|Activity plan report/);
-  assert.match(customMarkup, /Planned activity document/);
+  assert.match(customMarkup, /Supporting documents?/);
 });
 
 test('custom-report activities do not offer the system-generated activity plan PDF', () => {
@@ -120,7 +120,7 @@ test('custom-report activities do not offer the system-generated activity plan P
   }, 'ContractorPM');
   assert.doesNotMatch(markup, /data-pe-plan-report|Activity plan report/);
   assert.match(markup, /Activity progress report/);
-  assert.match(markup, /Planned activity document/);
+  assert.match(markup, /Supporting documents?/);
 });
 
 test('milestone permission requests expose consultant decisions and gated contractor entry', () => {
