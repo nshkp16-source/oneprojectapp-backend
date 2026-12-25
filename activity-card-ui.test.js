@@ -327,11 +327,17 @@ test('activity Preview fetches the current-month report and opens the generated 
     };
   const previewPdf = new Function(
     'window', '_peFetchActivityReport', '_safeHttpsUrl',
-    '_openAttachmentPreviewModal', '_peAppendReportPdfs',
+    '_openAttachmentPreviewModal', '_peAppendReportPdfs', '_peActivityProgressChartModel',
     `${scripts.find((script) => script.includes('const _pePdfLabels'))}; return window._peDownloadActivityReportPdf;`,
   )(
     context.window, fetchActivityReport, () => null,
     (...args) => { opened.push(args); return true; }, async () => {},
+    () => ({
+      startDay: Date.parse('2026-03-01T00:00:00Z'), endDay: Date.parse('2026-04-30T00:00:00Z'),
+      points: [{ day: Date.parse('2026-03-01T00:00:00Z'), value: 0 },
+        { day: Date.parse('2026-04-01T00:00:00Z'), value: 25 }],
+      hasHistory: true, label: 'Claimed',
+    }),
   );
   await previewPdf({ activity: { id: 7, project_id: 2 } }, [], {
     preview: true, activityId: 7, projectId: 2,
@@ -807,6 +813,13 @@ test('report overview uses the activity-report endpoint payload contract', () =>
   assert.match(source, /heading\('1\. Progress against plan'\);\s*drawProgressChart\(\);\s*if \(clientView\)/);
   assert.equal((source.match(/drawProgressChart\(\);/g) || []).length, 1);
   assert.doesNotMatch(source, /drawProgressBars|Progress at a glance/);
+  const progressPdf = scripts.find((script) => script.includes('const _peOriginalActivityPdf'));
+  assert.ok(progressPdf, 'the period-aware progress PDF renderer was not found');
+  const timelinePosition = progressPdf.indexOf('lineChart(_peActivityProgressChartModel(data))');
+  const barsPosition = progressPdf.indexOf("chart([\n      { label: _peL('Planned'");
+  const summaryPosition = progressPdf.indexOf("head(_pePdfLabel('executive')); text(summary)");
+  assert.ok(timelinePosition >= 0 && barsPosition > timelinePosition && summaryPosition > barsPosition,
+    'the timeline chart and horizontal bars should both appear near the report start, before the executive summary');
   assert.match(html, /data-pe-download-report/);
   assert.match(html, /Planned today/);
   assert.doesNotMatch(html, /pe-fold|Show \d+ more/);
