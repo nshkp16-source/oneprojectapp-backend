@@ -246,7 +246,7 @@ test('activity and task edits open their familiar forms and save through update 
 const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peActivityCardHtml', '_peReportPanelLine',
   '_peActivityProgressChartModel', '_peActivityProgressChartSvg', '_peActivityReportHtml',
   '_peActivityReportTaskItems', '_peBuildSystemTaskReportPdf', '_peSystemTaskReportsInPeriod',
-  '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
+  '_peRecentActivityPhotos', '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
   '_peCurrentMonthPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
   '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
@@ -409,56 +409,87 @@ test('task-report ordering keeps all reports chronological and latest selection 
   assert.deepEqual([...latest], ['Reinforcement.pdf', 'Latest formwork.pdf', 'Latest formwork attachment.pdf']);
 });
 
-test('activity download defaults to the plan and the latest report for each task', async () => {
-  const listeners = {};
-  const modes = [
-    { value: 'latest', checked: true, addEventListener() {} },
-    { value: 'all', checked: false, addEventListener() {} },
-    { value: 'choose', checked: false, addEventListener() {} },
+test('activity download includes all by default and Choose can omit an unchecked report', async () => {
+  const reports = [
+    { report_id: 1, task_id: 1, report_date: '2026-12-08', file_name: 'Old formwork.pdf', file_url: 'https://files.test/old.pdf' },
+    { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork.pdf', file_url: 'https://files.test/new.pdf' },
+    { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork annex.pdf', file_url: 'https://files.test/new-annex.pdf' },
+    { report_id: 3, task_id: 2, report_date: '2026-12-10', file_name: 'Reinforcement.pdf', file_url: 'https://files.test/reinforcement.pdf' },
   ];
-  const body = {
-    querySelectorAll(selector) {
-      if (selector === '[name="activity-task-report-mode"]') return modes;
-      return [];
-    },
-    querySelector(selector) {
-      if (selector === '[data-activity-include-plan]') return { checked: true };
-      if (selector === '[data-activity-include-custom]' || selector === '[data-activity-include-other]')
-        return { checked: false };
-      return null;
-    },
+  const selectReports = async (mode, uncheckedIndex = -1) => {
+    const listeners = {};
+    const modes = ['all', 'latest', 'choose'].map((value) => ({
+      value, checked: value === mode,
+      addEventListener: (_event, handler) => { listeners[`mode:${value}`] = handler; },
+    }));
+    const taskCheckboxes = reports.map((_report, index) => ({
+      checked: true, disabled: true, dataset: { activityTaskReportIndex: String(index) },
+    }));
+    const taskList = { hidden: true };
+    const body = {
+      innerHTML: '',
+      querySelectorAll(selector) {
+        if (selector === '[name="activity-task-report-mode"]') return modes;
+        if (selector === '[data-activity-task-report-index]') return taskCheckboxes;
+        return [];
+      },
+      querySelector(selector) {
+        if (selector === '[data-activity-task-report-list]') return taskList;
+        if (selector === '[data-activity-include-plan]') return { checked: true };
+        return null;
+      },
+    };
+    const foot = {
+      querySelector(selector) {
+        return { addEventListener: (_event, handler) => { listeners[selector] = handler; } };
+      },
+    };
+    const context = {
+      _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
+      escapeHtml: (value) => String(value),
+      _dcModal: (_title, html) => {
+        body.innerHTML = html;
+        return { body, foot, close() {} };
+      },
+    };
+    vm.createContext(context);
+    vm.runInContext(source, context);
+    const pending = vm.runInContext(`_peChooseActivityReportPackage({
+      plannedItem: { file_name: 'Plan.pdf', file_url: 'https://files.test/plan.pdf' },
+      taskReports: ${JSON.stringify(reports)}, otherFiles: [], onPreview: async () => {}
+    })`, context);
+    if (mode === 'choose') {
+      taskCheckboxes[uncheckedIndex].checked = false;
+      listeners['mode:choose']({ target: modes.find((item) => item.value === 'choose') });
+    }
+    listeners['[data-activity-package-download]']();
+    return { choice: await pending, body, taskCheckboxes, taskList };
   };
-  const foot = {
-    querySelector(selector) {
-      return { addEventListener: (_event, handler) => { listeners[selector] = handler; } };
-    },
-  };
-  const context = {
-    _safeHttpsUrl: (url) => String(url || '').startsWith('https://') ? url : '',
-    escapeHtml: (value) => String(value),
-    _dcModal: (_title, html) => {
-      body.innerHTML = html;
-      return { body, foot, close() {} };
-    },
-  };
+
+  const all = await selectReports('all');
+  assert.match(all.body.innerHTML, /value="all" checked/);
+  assert.deepEqual([...all.choice.baseItems].map((item) => item.file_name), ['Plan.pdf']);
+  assert.deepEqual([...all.choice.appendItems].map((item) => item.file_name), reports.map((item) => item.file_name));
+
+  const chosen = await selectReports('choose', 1);
+  assert.equal(chosen.taskList.hidden, false);
+  assert.ok(chosen.taskCheckboxes.every((checkbox) => !checkbox.disabled));
+  assert.deepEqual([...chosen.choice.appendItems].map((item) => item.file_name), [
+    'Old formwork.pdf', 'New formwork annex.pdf', 'Reinforcement.pdf',
+  ]);
+});
+
+test('activity PDF photo selection prioritizes the latest report and respects its date period', () => {
+  const context = {};
   vm.createContext(context);
   vm.runInContext(source, context);
-  const pending = vm.runInContext(`_peChooseActivityReportPackage({
-    plannedItem: { file_name: 'Plan.pdf', file_url: 'https://files.test/plan.pdf' },
-    taskReports: [
-      { report_id: 1, task_id: 1, report_date: '2026-12-08', file_name: 'Old formwork.pdf', file_url: 'https://files.test/old.pdf' },
-      { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork.pdf', file_url: 'https://files.test/new.pdf' },
-      { report_id: 2, task_id: 1, report_date: '2026-12-15', file_name: 'New formwork annex.pdf', file_url: 'https://files.test/new-annex.pdf' },
-      { report_id: 3, task_id: 2, report_date: '2026-12-10', file_name: 'Reinforcement.pdf', file_url: 'https://files.test/reinforcement.pdf' }
-    ],
-    otherFiles: [], onPreview: async () => {}
-  })`, context);
-  listeners['[data-activity-package-download]']();
-  const choice = await pending;
-  assert.deepEqual([...choice.baseItems].map((item) => item.file_name), ['Plan.pdf']);
-  assert.deepEqual([...choice.appendItems].map((item) => item.file_name), [
-    'New formwork.pdf', 'New formwork annex.pdf', 'Reinforcement.pdf',
-  ]);
+  const photos = vm.runInContext(`_peRecentActivityPhotos([
+    { task_id: 1, task_title: 'Excavation', report_id: 4, date: '2026-12-10', file_name: 'older.jpg' },
+    { task_id: 2, task_title: 'Formwork', report_id: 7, date: '2026-12-14', submitted_at: '2026-12-14T15:00:00Z', file_name: 'latest.jpg' },
+    { task_id: 2, task_title: 'Formwork', report_id: 6, date: '2026-12-14', submitted_at: '2026-12-14T10:00:00Z', file_name: 'earlier-same-day.jpg' },
+    { task_id: 3, task_title: 'Rebar', report_id: 8, date: '2026-12-20', file_name: 'outside-period.jpg' }
+  ], { from: '2026-12-01', to: '2026-12-15' }).map((photo) => photo.file_name)`, context);
+  assert.deepEqual([...photos], ['latest.jpg', 'earlier-same-day.jpg', 'older.jpg']);
 });
 
 test('custom activity downloads append its plan document and keep supporting documents distinct', async () => {
@@ -501,6 +532,7 @@ test('custom activity downloads append its plan document and keep supporting doc
       { scope: 'activity', file_name: 'Supporting file.pdf', file_url: 'https://files.test/support.pdf' },
       { scope: 'task', file_name: 'Task evidence.txt', file_url: 'https://files.test/task.txt' }
     ],
+    photos: [{ task_id: 3, task_title: 'Formwork', file_name: 'Formwork photo.jpg', file_url: 'https://files.test/formwork.jpg' }],
     completed_report_pdfs: [], daily_log: []
   }, async () => {})`, context);
   listeners['[data-activity-package-download]']();
@@ -508,7 +540,9 @@ test('custom activity downloads append its plan document and keep supporting doc
   assert.match(body.innerHTML, /Activity plan report/);
   assert.match(body.innerHTML, /Supporting documents \(1\)/);
   assert.deepEqual([...choice.baseItems].map((item) => item.file_name), ['Original activity plan.pdf']);
-  assert.deepEqual([...choice.otherFiles].map((file) => file.file_name), ['Supporting file.pdf', 'Task evidence.txt']);
+  assert.deepEqual([...choice.otherFiles].map((file) => file.file_name), [
+    'Supporting file.pdf', 'Task evidence.txt', 'Formwork photo.jpg',
+  ]);
 });
 
 test('Work Center report entry uses a short form with optional site details and retains a device draft', () => {

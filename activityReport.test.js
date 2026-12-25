@@ -13,8 +13,10 @@ test('activity report calculates approved quantities and resources as of the sel
       photos: [], files: [] },
     { id: 2, report_id: 2, task_id: 11, task_title: task.title, report_date: '2026-01-10', validation_status: 'approved',
       quantity_done: 20, quantity_failed: 0, delay_cause: 'weather', delay_note: 'Rain', delay_days: 1,
-      safety_note: 'PPE checked', resources: [{ resource_type: 'material', name: 'Cement', quantity: 3, unit: 'bags', hours: 2 }],
-      photos: [], files: [] },
+      safety_note: 'PPE checked', submitted_at: '2026-01-10T12:00:00Z',
+      photos: [{ file_name: 'Pour.jpg', file_url: 'https://files.test/pour.jpg', captured_at: '2026-01-10T11:00:00Z' }],
+      resources: [{ resource_type: 'material', name: 'Cement', quantity: 3, unit: 'bags', hours: 2 }],
+      files: [] },
     { id: 3, report_id: 3, task_id: 11, task_title: task.title, report_date: '2026-01-20', validation_status: 'approved',
       quantity_done: 70, quantity_failed: 0, resources: [{ resource_type: 'material', name: 'Cement', quantity: 8, unit: 'bags', hours: 4 }],
       photos: [], files: [] },
@@ -58,6 +60,10 @@ test('activity report calculates approved quantities and resources as of the sel
   assert.equal(report.resources.rows[0].used_quantity, 7);
   assert.equal(report.resources.rows[0].used_hours, 3);
   assert.equal(report.activity.report_mode, 'system');
+  assert.deepEqual(report.photos.map(({ report_id, submitted_at, task_title, file_name }) =>
+    [report_id, submitted_at, task_title, file_name]), [
+    [2, '2026-01-10T12:00:00Z', 'Concrete pour', 'Pour.jpg'],
+  ]);
   assert.deepEqual(report.delays, [{
     date: '2026-01-10', cause: 'weather', days: 1, text: 'Rain', task_title: 'Concrete pour',
   }]);

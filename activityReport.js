@@ -275,14 +275,22 @@ export async function buildActivityReport(pool, { activity, asOfDate = null, per
   for (const r of approved) {
     const date = dateOnly(r.report_date);
     for (const p of r.photos || []) {
-      photos.push({ task_id: r.task_id, task_title: r.task_title, date, file_name: p.file_name, file_url: p.file_url, captured_at: p.captured_at || null });
+      photos.push({
+        task_id: r.task_id, task_title: r.task_title, report_id: r.report_id || r.id,
+        submitted_at: r.submitted_at || null, date, file_name: p.file_name,
+        file_url: p.file_url, captured_at: p.captured_at || null,
+      });
     }
     if (r.attachment_url && !isImage(r.attachment_name, '')) {
       files.push({ scope: 'task', task_id: r.task_id, task_title: r.task_title, date, file_name: r.attachment_name || 'Attachment', file_url: r.attachment_url, type: 'Report' });
     }
     for (const f of r.files || []) {
       if (isImage(f.file_name, f.mime_type)) {
-        photos.push({ task_id: r.task_id, task_title: r.task_title, date, file_name: f.file_name, file_url: f.file_url, captured_at: null });
+        photos.push({
+          task_id: r.task_id, task_title: r.task_title, report_id: r.report_id || r.id,
+          submitted_at: r.submitted_at || null, date, file_name: f.file_name,
+          file_url: f.file_url, captured_at: null,
+        });
       } else {
         files.push({ scope: 'task', task_id: r.task_id, task_title: r.task_title, date, file_name: f.file_name, file_url: f.file_url, type: f.type || 'Report' });
       }
