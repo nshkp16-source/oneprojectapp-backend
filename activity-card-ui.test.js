@@ -804,12 +804,9 @@ test('report overview uses the activity-report endpoint payload contract', () =>
   assert.match(html, /<polyline points="/);
   assert.match(html, /Plan/);
   assert.match(source, /const drawProgressChart = \(\) =>/);
-  assert.match(source, /const drawProgressBars = \(\) =>/);
-  assert.match(source, /Planned to date/);
-  assert.match(source, /label: 'Claimed'/);
-  assert.match(source, /label: 'Certified'/);
-  assert.match(source, /drawProgressBars\(\);\s*if \(clientView\)/);
-  assert.equal((source.match(/heading\('1\. Progress against plan'\);\s*drawProgressChart\(\);/g) || []).length, 2);
+  assert.match(source, /heading\('1\. Progress against plan'\);\s*drawProgressChart\(\);\s*if \(clientView\)/);
+  assert.equal((source.match(/drawProgressChart\(\);/g) || []).length, 1);
+  assert.doesNotMatch(source, /drawProgressBars|Progress at a glance/);
   assert.match(html, /data-pe-download-report/);
   assert.match(html, /Planned today/);
   assert.doesNotMatch(html, /pe-fold|Show \d+ more/);
