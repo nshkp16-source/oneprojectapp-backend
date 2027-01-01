@@ -375,6 +375,19 @@ function isActivityCreator(activity, userId, role) {
   return String(activity.creator_id) === String(userId) && activity.creator_role === role;
 }
 
+function sanitizeActivityNoteHtml(value) {
+  const allowed = new Set(['p', 'br', 'strong', 'b', 'em', 'i', 'u', 'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'blockquote']);
+  return String(value || '').slice(0, 30000)
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(\/?)([a-z][a-z0-9]*)\b[^>]*>/gi, (tag, closing, name) =>
+      allowed.has(name.toLowerCase()) ? `<${closing ? '/' : ''}${name.toLowerCase()}>` : '');
+}
+
+function activityNoteText(value) {
+  return String(value || '').replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ')
+    .replace(/&(?:amp|lt|gt|quot|#39);/gi, ' ').replace(/\s+/g, ' ').trim();
+}
+
 function fail(res, err, label) {
   if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, ...err.extra });
   console.error(label, err);
@@ -387,6 +400,27 @@ function registerActivityRoutes(app, deps) {
   const { pool, authenticateToken, upload, requireProjectLifecycleWrite, wcSide, isWCLeader } = deps;
   const attachmentFiles = (req) => req.files?.attachments || [];
   const legacyFile = (req) => req.files?.linked_file?.[0] || null;
+  const consultantLeader = (role) => isWCLeader(role) && wcSide(role) === 'Consultant';
+  const certifiedDriver = (row) => drivesMilestone(row) && Number(row.certified_progress_pct) > 0;
+  const notifyLifecycle = async (projectId, entityId, actorId, actorRole, message, emailSubject) => {
+    if (!deps.notify || !deps.projectRecipients) return;
+    try {
+      const recipients = await deps.projectRecipients(projectId);
+      if (!recipients.length) return;
+      await deps.notify({
+        projectId, entityId, entityType: 'activity_lifecycle_requests',
+        message, actorId, actorRole, recipients, email: true, emailSubject,
+      });
+    } catch (error) {
+      console.error('[activity lifecycle] notification failed:', error);
+    }
+  };
+  const activityState = (row) => ({
+    title: row.title, description: row.description, done_when: row.done_when,
+    start_date: dateOnly(row.start_date), end_date: dateOnly(row.end_date),
+    activity_type: row.activity_type, planned_quantity: row.planned_quantity,
+    unit: row.unit, status: row.status,
+  });
 
   async function saveAttachments(db, files, { projectId, entityType, entityId, userId, role }, uploads, retainImmediately = false) {
     const saved = [];
@@ -417,12 +451,15 @@ function registerActivityRoutes(app, deps) {
       if (!isWCLeader(role)) throw new HttpError(403, 'Only leaders and PMs can add activity attachments.');
       if (!req.files?.length) throw new HttpError(400, 'Choose at least one attachment.');
       const activity = (await pool.query(
-        `SELECT id, side, creator_id, creator_role, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
+        `SELECT id, side, creator_id, creator_role, status, certified_progress_pct, drives_milestone
+         FROM planning_execution WHERE id = $1 AND project_id = $2`,
         [activityId, projectId])).rows[0];
       if (!activity) throw new HttpError(404, 'Activity not found.');
       if (activity.side !== wcSide(role)) throw new HttpError(403, 'You cannot edit an activity from the other side.');
       if (!isActivityCreator(activity, userId, role)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
+      if (certifiedDriver(activity) && activity.status === 'completed')
+        throw new HttpError(409, 'This certified activity must be reopened by a consultant before it can be edited.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       const attachments = await saveAttachments(pool, req.files, {
         projectId, entityType: 'planning_activity', entityId: activityId, userId, role,
@@ -444,12 +481,15 @@ function registerActivityRoutes(app, deps) {
       if (!projectId || !activityId || !attachmentId) throw new HttpError(400, 'projectId, activityId and attachmentId are required.');
       if (!isWCLeader(role)) throw new HttpError(403, 'Only leaders and PMs can remove activity attachments.');
       const activity = (await pool.query(
-        `SELECT id, side, creator_id, creator_role, status FROM planning_execution WHERE id = $1 AND project_id = $2`,
+        `SELECT id, side, creator_id, creator_role, status, certified_progress_pct, drives_milestone
+         FROM planning_execution WHERE id = $1 AND project_id = $2`,
         [activityId, projectId])).rows[0];
       if (!activity) throw new HttpError(404, 'Activity not found.');
       if (activity.side !== wcSide(role) || !isActivityCreator(activity, userId, role))
         throw new HttpError(403, 'Only the creating leader on this activity’s side can remove attachments.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
+      if (certifiedDriver(activity) && activity.status === 'completed')
+        throw new HttpError(409, 'This certified activity must be reopened by a consultant before it can be edited.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       const attachment = (await pool.query(
         `SELECT id, file_id, resource_type FROM card_attachments
@@ -657,6 +697,20 @@ function registerActivityRoutes(app, deps) {
         approved_quantity: Number(row.approved_quantity) || 0,
         last_approved_date: row.last_approved_date || null,
       })) : undefined;
+      const lifecycleRequests = (await pool.query(
+        `SELECT id, request_type, status, requested_by_id, requested_by_role, request_note,
+                consultant_note_html, decided_by_id, decided_by_role, decision_note,
+                requested_at, decided_at, scheduled_at, completed_at
+         FROM activity_lifecycle_requests
+         WHERE activity_id = $1 AND project_id = $2
+         ORDER BY requested_at DESC, id DESC LIMIT 20`, [activityId, projectId])).rows;
+      const changeHistory = (await pool.query(
+        `SELECT id, action, actor_id, actor_role, before_state, after_state, note_html, created_at
+         FROM activity_change_history
+         WHERE activity_id = $1 AND project_id = $2
+         ORDER BY created_at DESC, id DESC LIMIT 20`, [activityId, projectId])).rows;
+      const activeDeleteNotice = lifecycleRequests.find((item) =>
+        item.request_type === 'delete' && item.status === 'approved_notice');
       return res.json({
         activity: visibleActivity,
         attachments,
@@ -680,9 +734,27 @@ function registerActivityRoutes(app, deps) {
           stages: stagesByTask.get(task.id) || [],
         })),
         progress_reports: progressReports,
-        can_add_task: isWCLeader(role) && activity.side === viewerSide && activity.status !== 'closed',
-        can_edit_activity: isWCLeader(role) && activity.side === viewerSide && isActivityCreator(activity, userId, role) && activity.status !== 'closed',
+        can_add_task: isWCLeader(role) && activity.side === viewerSide && activity.status !== 'closed'
+          && !(certifiedDriver(activity) && activity.status === 'completed'),
+        can_edit_activity: isWCLeader(role) && activity.side === viewerSide && isActivityCreator(activity, userId, role)
+          && activity.status !== 'closed'
+          && !(certifiedDriver(activity) && activity.status === 'completed'),
         can_delete_activity: isWCLeader(role) && activity.side === viewerSide,
+        can_request_reopen: isWCLeader(role) && viewerSide === 'Contractor'
+          && isActivityCreator(activity, userId, role) && certifiedDriver(activity)
+          && ['completed', 'closed'].includes(activity.status),
+        can_consultant_reopen: consultantLeader(role) && viewerSide === 'Consultant'
+          && certifiedDriver(activity) && ['completed', 'closed'].includes(activity.status),
+        can_request_deletion: isWCLeader(role) && viewerSide === activity.side
+          && isActivityCreator(activity, userId, role) && certifiedDriver(activity)
+          && activity.status !== 'closed',
+        can_cancel_deletion_notice: consultantLeader(role) && viewerSide === 'Consultant'
+          && Boolean(activeDeleteNotice),
+        can_confirm_deletion: Boolean(activeDeleteNotice && activity.status !== 'closed'
+          && (new Date(activeDeleteNotice.scheduled_at).getTime() <= Date.now())
+          && (isActivityCreator(activity, userId, role) || consultantLeader(role))),
+        lifecycle_requests: lifecycleRequests,
+        change_history: changeHistory,
         viewer_side: viewerSide,
       });
     } catch (err) { return fail(res, err, 'GET /api/planning-execution/:activityId/activity-card:'); }
@@ -736,6 +808,10 @@ function registerActivityRoutes(app, deps) {
           throw new HttpError(403, 'Only the activity creator can add a custom report.');
         if (!(await isMember(deps, projectId, userId, role)))
           throw new HttpError(403, 'You are not a member of this project.');
+        if (activity.status === 'closed')
+          throw new HttpError(409, 'A closed activity cannot have its reports edited.');
+        if (certifiedDriver(activity) && activity.status === 'completed')
+          throw new HttpError(409, 'This certified activity must be reopened by a consultant before its reports can be edited.');
 
         const uploaded = await uploads.upload(
           req.file.buffer, req.file.originalname, 'planning_execution/custom-reports', req.file.mimetype);
@@ -793,6 +869,10 @@ function registerActivityRoutes(app, deps) {
           throw new HttpError(404, 'Activity not found.');
         if (!isActivityCreator(activity, userId, role))
           throw new HttpError(403, 'Only the activity creator can remove a custom report.');
+        if (activity.status === 'closed')
+          throw new HttpError(409, 'A closed activity cannot have its reports edited.');
+        if (certifiedDriver(activity) && activity.status === 'completed')
+          throw new HttpError(409, 'This certified activity must be reopened by a consultant before its reports can be edited.');
         const report = (await client.query(
           `SELECT id, file_id, resource_type FROM activity_custom_reports
            WHERE id = $1 AND activity_id = $2 AND project_id = $3 FOR UPDATE`,
@@ -908,6 +988,8 @@ function registerActivityRoutes(app, deps) {
       if (!activity) throw new HttpError(404, 'Activity not found.');
       if (!isActivityCreator(activity, userId, role)) throw new HttpError(403, 'Only the creating leader can edit this activity.');
       if (activity.status === 'closed') throw new HttpError(409, 'A closed activity cannot be edited.');
+      if (certifiedDriver(activity) && activity.status === 'completed')
+        throw new HttpError(409, 'This certified activity must be reopened by a consultant before it can be edited.');
       if (wcSide(role) !== activity.side) throw new HttpError(403, 'You cannot edit an activity from the other side.');
       if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
 
@@ -1044,8 +1126,19 @@ function registerActivityRoutes(app, deps) {
             [task.id, Math.round((plannedQuantity * Number(task.weight_pct) / 100 + Number.EPSILON) * 1000) / 1000]);
         }
       }
+      if (certifiedDriver(activity)) {
+        await client.query(
+          `INSERT INTO activity_change_history
+             (project_id, activity_id, action, actor_id, actor_role, before_state, after_state)
+           VALUES ($1,$2,'edited',$3,$4,$5::jsonb,$6::jsonb)`,
+          [projectId, activityId, userId, role, JSON.stringify(activityState(activity)), JSON.stringify(activityState(updated))]);
+      }
       await client.query('COMMIT');
       uploads.keepAll();
+      if (certifiedDriver(activity))
+        await notifyLifecycle(projectId, activityId, userId, role,
+          `Certified milestone-driving activity "${activity.title}" was edited by ${role}. Review its activity history.`,
+          'Certified activity updated');
       let cleanupWarning = null;
       if (replacedTemplateId) {
         try {
@@ -1282,6 +1375,8 @@ function registerActivityRoutes(app, deps) {
       if (!act || act.side !== side) throw new HttpError(404, 'Activity not found.');
       if (!(await isMember(deps, act.project_id, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
       if (act.status === 'closed') throw new HttpError(409, 'This activity is closed. Tasks cannot be added.');
+      if (certifiedDriver(act) && act.status === 'completed')
+        throw new HttpError(409, 'This certified activity must be reopened by a consultant before tasks can be added.');
 
       const existing = (await client.query(
         `SELECT id, title, weight_pct, progress_pct FROM workspace_work_center WHERE activity_id = $1 ORDER BY id FOR UPDATE`, [activityId])).rows;
@@ -1358,8 +1453,25 @@ function registerActivityRoutes(app, deps) {
          progressBefore, progressAfter]);
 
       await client.query(`UPDATE planning_execution SET progress_pct = $2, updated_at = NOW() WHERE id = $1`, [activityId, progressAfter]);
+      if (certifiedDriver(act)) {
+        await client.query(
+          `INSERT INTO activity_change_history
+             (project_id, activity_id, action, actor_id, actor_role, before_state, after_state)
+           VALUES ($1,$2,'edited',$3,$4,$5::jsonb,$6::jsonb)`,
+          [act.project_id, activityId, userId, role, JSON.stringify({
+            activity: activityState(act), task_count: existing.length,
+          }), JSON.stringify({
+            activity: { ...activityState(act), progress_pct: progressAfter },
+            task_added: { id: created.id, title: created.title, weight_pct: newWeight },
+            task_count: existing.length + 1,
+          })]);
+      }
       await client.query('COMMIT');
       uploads.keepAll();
+      if (certifiedDriver(act))
+        await notifyLifecycle(act.project_id, activityId, userId, role,
+          `Certified milestone-driving activity "${act.title}" was changed by adding task "${created.title}". Review its activity history.`,
+          'Certified activity updated');
       notifyAssigned(deps, { projectId: act.project_id, userId, role }, act.title,
         [{ ...created, assigned_members: parseJson(created.assigned_members, [], 'assigned_members') }]).catch(() => {});
       return res.status(201).json({ success: true, task: created, ...visibleSummary });
@@ -1434,19 +1546,225 @@ function registerActivityRoutes(app, deps) {
     };
   }
 
-  async function authorizeActivityDeletion(db, activity, projectId, userId, role) {
+  async function authorizeActivityDeletion(db, activity, projectId, userId, role, { allowConsultant = false } = {}) {
     if (!activity) throw new HttpError(404, 'Activity not found.');
-    if (!isWCLeader(role) || wcSide(role) !== activity.side)
+    if (!isWCLeader(role) || (wcSide(role) !== activity.side && !(allowConsultant && consultantLeader(role))))
       throw new HttpError(403, 'Only a leader on this activity’s side can delete it.');
     if (!(await isMember(deps, projectId, userId, role)))
       throw new HttpError(403, 'You are not a member of this project.');
+    if (activity.status === 'closed')
+      throw new HttpError(409, 'A closed activity cannot be deleted.');
     const decided = (await db.query(
       `SELECT 1 FROM activity_verifications
        WHERE activity_id = $1 AND status IN ('verified', 'verified_with_changes', 'rejected')
        LIMIT 1`, [activity.id])).rows.length > 0;
-    if (decided)
+    if (decided && !certifiedDriver(activity))
       throw new HttpError(409, 'This activity has permanent verification history and cannot be deleted.');
   }
+
+  app.post('/api/planning-execution/:activityId/lifecycle-requests', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+    let client;
+    try {
+      const { user_id: userId, role } = req.user;
+      const projectId = Number(req.body?.projectId);
+      const activityId = Number(req.params.activityId);
+      const requestType = String(req.body?.request_type || '');
+      const note = String(req.body?.note || '').trim();
+      if (!Number.isSafeInteger(projectId) || projectId < 1 || !Number.isSafeInteger(activityId) || activityId < 1)
+        throw new HttpError(400, 'projectId and activityId are required.');
+      if (!['delete', 'reopen'].includes(requestType))
+        throw new HttpError(400, 'Choose a deletion or reopening request.');
+      if (!note || note.length > 1000)
+        throw new HttpError(400, 'Enter a short reason of up to 1000 characters.');
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const activity = (await client.query(
+        `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [activityId, projectId])).rows[0];
+      if (!activity) throw new HttpError(404, 'Activity not found.');
+      if (!certifiedDriver(activity))
+        throw new HttpError(409, 'Consultant lifecycle requests are only available for milestone-driving activities with certified progress.');
+      if (!(await isMember(deps, projectId, userId, role)))
+        throw new HttpError(403, 'You are not a member of this project.');
+      if (requestType === 'delete') {
+        if (!isWCLeader(role) || wcSide(role) !== activity.side || !isActivityCreator(activity, userId, role))
+          throw new HttpError(403, 'Only the activity’s creating leader can request deletion.');
+        if (activity.status === 'closed')
+          throw new HttpError(409, 'A closed activity cannot be deleted.');
+      } else {
+        if (!isWCLeader(role) || wcSide(role) !== 'Contractor' || activity.side !== 'Contractor'
+          || !isActivityCreator(activity, userId, role))
+          throw new HttpError(403, 'Only the contractor activity creator can request reopening.');
+        if (!['completed', 'closed'].includes(activity.status))
+          throw new HttpError(409, 'Only a completed or closed activity can be reopened.');
+      }
+      const request = (await client.query(
+        `INSERT INTO activity_lifecycle_requests
+           (project_id, activity_id, request_type, requested_by_id, requested_by_role, request_note)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [projectId, activityId, requestType, userId, role, note])).rows[0];
+      await client.query('COMMIT');
+      await notifyLifecycle(projectId, request.id, userId, role,
+        `${role} requested ${requestType === 'delete' ? 'deletion' : 'reopening'} of certified activity "${activity.title}": ${note}`,
+        requestType === 'delete' ? 'Activity deletion requested' : 'Activity reopening requested');
+      return res.status(201).json({ success: true, request });
+    } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      if (error.code === '23505')
+        return fail(res, new HttpError(409, 'There is already an open request of this type for the activity.'), 'POST activity lifecycle request:');
+      return fail(res, error, 'POST activity lifecycle request:');
+    } finally { if (client) client.release(); }
+  });
+
+  app.post('/api/planning-execution/:activityId/reopen', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+    let client;
+    try {
+      const { user_id: userId, role } = req.user;
+      const projectId = Number(req.body?.projectId);
+      const activityId = Number(req.params.activityId);
+      const noteHtml = sanitizeActivityNoteHtml(req.body?.note_html);
+      if (!Number.isSafeInteger(projectId) || projectId < 1 || !Number.isSafeInteger(activityId) || activityId < 1)
+        throw new HttpError(400, 'projectId and activityId are required.');
+      if (activityNoteText(noteHtml).length < 10)
+        throw new HttpError(400, 'Write a note describing the unfinished work (at least 10 characters).');
+      if (!consultantLeader(role)) throw new HttpError(403, 'Only consultant leaders and PMs can reopen this activity.');
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const activity = (await client.query(
+        `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [activityId, projectId])).rows[0];
+      if (!activity) throw new HttpError(404, 'Activity not found.');
+      if (!certifiedDriver(activity)) throw new HttpError(409, 'Only a certified milestone-driving activity can be reopened.');
+      if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
+      if (!['completed', 'closed'].includes(activity.status))
+        throw new HttpError(409, 'This activity is not completed or closed.');
+      const updated = (await client.query(
+        `UPDATE planning_execution SET status = 'ongoing', updated_at = NOW()
+         WHERE id = $1 RETURNING *`, [activityId])).rows[0];
+      await client.query(
+        `INSERT INTO activity_change_history
+           (project_id, activity_id, action, actor_id, actor_role, before_state, after_state, note_html)
+         VALUES ($1,$2,'reopened',$3,$4,$5::jsonb,$6::jsonb,$7)`,
+        [projectId, activityId, userId, role, JSON.stringify(activityState(activity)),
+          JSON.stringify(activityState(updated)), noteHtml]);
+      await client.query('COMMIT');
+      await notifyLifecycle(projectId, activityId, userId, role,
+        `Consultant reopened certified activity "${activity.title}" and recorded instructions about unfinished work.`,
+        'Certified activity reopened');
+      return res.json({ success: true, activity: updated });
+    } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return fail(res, error, 'POST activity reopen:');
+    } finally { if (client) client.release(); }
+  });
+
+  app.post('/api/planning-execution/:activityId/lifecycle-requests/:requestId/decision', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+    let client;
+    try {
+      const { user_id: userId, role } = req.user;
+      const projectId = Number(req.body?.projectId);
+      const activityId = Number(req.params.activityId);
+      const requestId = Number(req.params.requestId);
+      const decision = String(req.body?.decision || '');
+      const decisionNote = String(req.body?.decision_note || '').trim();
+      const noteHtml = sanitizeActivityNoteHtml(req.body?.note_html);
+      if (!consultantLeader(role)) throw new HttpError(403, 'Only consultant leaders and PMs can decide activity lifecycle requests.');
+      if (!['approve', 'reject'].includes(decision)) throw new HttpError(400, 'Choose approve or reject.');
+      if (decisionNote.length > 1000) throw new HttpError(400, 'The decision note is too long.');
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const activity = (await client.query(
+        `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+        [activityId, projectId])).rows[0];
+      if (!activity) throw new HttpError(404, 'Activity not found.');
+      if (!certifiedDriver(activity)) throw new HttpError(409, 'This activity no longer qualifies for lifecycle approval.');
+      if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
+      const request = (await client.query(
+        `SELECT * FROM activity_lifecycle_requests
+         WHERE id = $1 AND activity_id = $2 AND project_id = $3 AND status = 'pending'
+         FOR UPDATE`, [requestId, activityId, projectId])).rows[0];
+      if (!request) throw new HttpError(404, 'The pending activity request was not found.');
+      if (request.request_type === 'delete' && activity.status === 'closed')
+        throw new HttpError(409, 'A closed activity cannot be deleted.');
+      if (request.request_type === 'reopen' && !['completed', 'closed'].includes(activity.status))
+        throw new HttpError(409, 'The activity is no longer completed or closed.');
+      if (decision === 'approve' && request.request_type === 'reopen'
+        && activityNoteText(noteHtml).length < 10)
+        throw new HttpError(400, 'Add a note describing the unfinished work before reopening.');
+
+      const status = decision === 'reject' ? 'rejected'
+        : request.request_type === 'delete' ? 'approved_notice' : 'approved';
+      const scheduledAt = status === 'approved_notice' ? new Date(Date.now() + 3 * 86400000) : null;
+      const updatedRequest = (await client.query(
+        `UPDATE activity_lifecycle_requests
+         SET status = $2, decided_by_id = $3, decided_by_role = $4, decision_note = $5,
+             consultant_note_html = CASE WHEN $6 = 'reopen' AND $2 = 'approved' THEN $7 ELSE consultant_note_html END,
+             decided_at = NOW(), scheduled_at = $8
+         WHERE id = $1 RETURNING *`,
+        [requestId, status, userId, role, decisionNote, request.request_type, noteHtml || null, scheduledAt])).rows[0];
+      let updatedActivity = activity;
+      if (status === 'approved' && request.request_type === 'reopen') {
+        updatedActivity = (await client.query(
+          `UPDATE planning_execution SET status = 'ongoing', updated_at = NOW()
+           WHERE id = $1 RETURNING *`, [activityId])).rows[0];
+        await client.query(
+          `INSERT INTO activity_change_history
+             (project_id, activity_id, request_id, action, actor_id, actor_role, before_state, after_state, note_html)
+           VALUES ($1,$2,$3,'reopened',$4,$5,$6::jsonb,$7::jsonb,$8)`,
+          [projectId, activityId, requestId, userId, role, JSON.stringify(activityState(activity)),
+            JSON.stringify(activityState(updatedActivity)), noteHtml]);
+      }
+      await client.query('COMMIT');
+      const message = decision === 'reject'
+        ? `Consultant rejected the ${request.request_type} request for "${activity.title}".${decisionNote ? ` ${decisionNote}` : ''}`
+        : request.request_type === 'delete'
+          ? `Consultant approved deletion of "${activity.title}". The 3-day notice ends ${new Date(updatedRequest.scheduled_at).toISOString()}; a leader must confirm deletion after that time.`
+          : `Consultant reopened "${activity.title}" and recorded instructions about unfinished work.`;
+      await notifyLifecycle(projectId, requestId, userId, role, message,
+        decision === 'reject' ? 'Activity request declined' : request.request_type === 'delete'
+          ? 'Activity deletion approved' : 'Activity reopened');
+      return res.json({ success: true, request: updatedRequest, activity: updatedActivity });
+    } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return fail(res, error, 'POST activity lifecycle decision:');
+    } finally { if (client) client.release(); }
+  });
+
+  app.post('/api/planning-execution/:activityId/lifecycle-requests/:requestId/cancel', authenticateToken,
+    requireProjectLifecycleWrite, async (req, res) => {
+    let client;
+    try {
+      const { user_id: userId, role } = req.user;
+      const projectId = Number(req.body?.projectId);
+      const activityId = Number(req.params.activityId);
+      const requestId = Number(req.params.requestId);
+      if (!consultantLeader(role)) throw new HttpError(403, 'Only consultant leaders and PMs can cancel a deletion notice.');
+      client = await pool.connect();
+      await client.query('BEGIN');
+      const request = (await client.query(
+        `SELECT r.*, a.title FROM activity_lifecycle_requests r
+         JOIN planning_execution a ON a.id = r.activity_id
+         WHERE r.id = $1 AND r.activity_id = $2 AND r.project_id = $3
+           AND r.request_type = 'delete' AND r.status = 'approved_notice'
+         FOR UPDATE OF r, a`, [requestId, activityId, projectId])).rows[0];
+      if (!request) throw new HttpError(404, 'The active deletion notice was not found.');
+      if (!(await isMember(deps, projectId, userId, role))) throw new HttpError(403, 'You are not a member of this project.');
+      await client.query(
+        `UPDATE activity_lifecycle_requests SET status = 'cancelled', completed_at = NOW()
+         WHERE id = $1`, [requestId]);
+      await client.query('COMMIT');
+      await notifyLifecycle(projectId, requestId, userId, role,
+        `Consultant cancelled the scheduled deletion of "${request.title}".`,
+        'Activity deletion cancelled');
+      return res.json({ success: true });
+    } catch (error) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      return fail(res, error, 'POST activity deletion notice cancellation:');
+    } finally { if (client) client.release(); }
+  });
 
   app.get('/api/planning-execution/:activityId/delete-preview', authenticateToken, async (req, res) => {
     try {
@@ -1466,6 +1784,7 @@ function registerActivityRoutes(app, deps) {
   app.delete('/api/planning-execution/:activityId', authenticateToken,
     requireProjectLifecycleWrite, async (req, res) => {
     let client;
+    let lifecycleDeleteRequest = null;
     try {
       const projectId = Number(req.body?.projectId);
       const activityId = Number(req.params.activityId);
@@ -1477,7 +1796,28 @@ function registerActivityRoutes(app, deps) {
       const activity = (await client.query(
         `SELECT * FROM planning_execution WHERE id = $1 AND project_id = $2 FOR UPDATE`,
         [activityId, projectId])).rows[0];
-      await authorizeActivityDeletion(client, activity, projectId, req.user.user_id, req.user.role);
+      const lifecycleRequestId = Number(req.body?.lifecycleRequestId) || null;
+      await authorizeActivityDeletion(client, activity, projectId, req.user.user_id, req.user.role,
+        { allowConsultant: Boolean(lifecycleRequestId) });
+      if (certifiedDriver(activity)) {
+        if (!lifecycleRequestId)
+          throw new HttpError(409, 'Certified milestone-driving activities require consultant-approved deletion and a 3-day notice period.');
+        lifecycleDeleteRequest = (await client.query(
+          `SELECT * FROM activity_lifecycle_requests
+           WHERE id = $1 AND activity_id = $2 AND project_id = $3
+             AND request_type = 'delete' AND status = 'approved_notice'
+           FOR UPDATE`, [lifecycleRequestId, activityId, projectId])).rows[0];
+        if (!lifecycleDeleteRequest)
+          throw new HttpError(409, 'There is no consultant-approved deletion notice for this activity.');
+        if (new Date(lifecycleDeleteRequest.scheduled_at).getTime() > Date.now())
+          throw new HttpError(409, `The deletion notice period ends at ${lifecycleDeleteRequest.scheduled_at.toISOString()}.`);
+        const isRequester = String(lifecycleDeleteRequest.requested_by_id) === String(req.user.user_id)
+          && lifecycleDeleteRequest.requested_by_role === req.user.role;
+        if (!isRequester && !consultantLeader(req.user.role))
+          throw new HttpError(403, 'Only the original requester or a consultant leader can confirm this deletion.');
+      } else if (lifecycleRequestId) {
+        throw new HttpError(409, 'This activity does not require the certified-progress deletion workflow.');
+      }
       const kind = activity.baseline_milestone_id ? 'baseline'
         : activity.additional_milestone_id ? 'additional' : null;
       const milestoneId = kind ? Number(activity[`${kind}_milestone_id`]) : null;
@@ -1589,6 +1929,13 @@ function registerActivityRoutes(app, deps) {
         WHERE project_id = $1 AND entity_type = 'planning_activity' AND entity_id = $2`,
       [projectId, activityId]);
       await client.query(`DELETE FROM planning_execution_tracking WHERE activity_id = $1`, [activityId]);
+      if (lifecycleDeleteRequest) {
+        lifecycleDeleteRequest = (await client.query(
+          `UPDATE activity_lifecycle_requests
+           SET status = 'completed', completed_at = NOW()
+           WHERE id = $1 AND status = 'approved_notice'
+           RETURNING *`, [lifecycleDeleteRequest.id])).rows[0];
+      }
       const deleted = await client.query(
         `DELETE FROM planning_execution WHERE id = $1 AND project_id = $2 RETURNING id`,
         [activityId, projectId]);
@@ -1597,6 +1944,10 @@ function registerActivityRoutes(app, deps) {
       if (kind && drivesMilestone(activity))
         await syncMilestone(client, kind, milestoneId, { id: req.user.user_id, role: req.user.role });
       await client.query('COMMIT');
+      if (lifecycleDeleteRequest)
+        await notifyLifecycle(projectId, lifecycleDeleteRequest.id, req.user.user_id, req.user.role,
+          `Certified milestone-driving activity "${activity.title}" was deleted after the consultant-approved 3-day notice period.`,
+          'Activity deletion completed');
 
       const cleanupErrors = [];
       const uniqueAssets = [...new Map(assets.filter((asset) => asset.id)
@@ -1655,6 +2006,7 @@ function registerActivityRoutes(app, deps) {
       `SELECT w.id, w.project_id, w.activity_id, w.side, w.title, w.linked_file_id,
               pe.project_id AS activity_project_id, pe.side AS activity_side,
               pe.status AS activity_status, pe.activity_type, pe.planned_quantity,
+              pe.certified_progress_pct,
               pe.progress_pct AS activity_progress_pct, pe.baseline_milestone_id,
               pe.additional_milestone_id, pe.drives_milestone
        FROM workspace_work_center w
@@ -1668,6 +2020,9 @@ function registerActivityRoutes(app, deps) {
       throw new HttpError(409, 'The task and its activity belong to different projects.');
     if (task.activity_status === 'closed')
       throw new HttpError(409, 'Tasks in a closed activity cannot be deleted.');
+    if (task.drives_milestone && Number(task.certified_progress_pct) > 0
+      && task.activity_status === 'completed')
+      throw new HttpError(409, 'This certified activity must be reopened by a consultant before its tasks can be deleted.');
 
     const siblings = (await client.query(
       `SELECT id, project_id, side, title, weight_pct
@@ -1768,6 +2123,16 @@ function registerActivityRoutes(app, deps) {
       actor: { id: userId, role },
     });
     activityAfter = recomputed;
+    if (task.drives_milestone && Number(task.certified_progress_pct) > 0) {
+      await client.query(
+        `INSERT INTO activity_change_history
+           (project_id, activity_id, action, actor_id, actor_role, before_state, after_state)
+         VALUES ($1,$2,'edited',$3,$4,$5::jsonb,$6::jsonb)`,
+        [projectId, task.activity_id, userId, role,
+          JSON.stringify({ task: { id: taskId, title: task.title }, task_count: siblings.length }),
+          JSON.stringify({ task_deleted: { id: taskId, title: task.title }, task_count: remaining.length,
+            activity_progress_pct: recomputed?.progress_pct ?? 0 })]);
+    }
     await client.query(
       `INSERT INTO activity_weight_changes
          (project_id, activity_id, changed_by_id, changed_by_role, reason,

@@ -605,6 +605,31 @@ function render(card, viewerRole = 'ConsultantPM', verificationData = { verifica
   );
 }
 
+test('certified activity cards expose lifecycle controls only when permitted', () => {
+  const card = {
+    viewer_side: 'Contractor',
+    activity: { id: 44, title: 'Certified foundation', side: 'Contractor', status: 'completed',
+      drives_milestone: true, certified_progress_pct: 100, activity_type: 'quantity', planned_quantity: 200, unit: 'm3' },
+    tasks: [], progress_reports: [],
+    can_request_reopen: true,
+    can_request_deletion: true,
+    can_edit_activity: false,
+    lifecycle_requests: [
+      { id: 51, request_type: 'reopen', status: 'pending', request_note: 'Finish the remaining section.' },
+      { id: 52, request_type: 'delete', status: 'approved_notice', scheduled_at: '2027-01-04T00:00:00Z' },
+    ],
+    can_confirm_deletion: true,
+    can_cancel_deletion_notice: false,
+  };
+  const markup = render(card, 'ContractorPM');
+  assert.match(markup, /data-pe-request-reopen/);
+  assert.match(markup, /data-pe-request-deletion/);
+  assert.match(markup, /data-pe-confirm-deletion/);
+  assert.doesNotMatch(markup, /data-pe-direct-reopen|data-pe-cancel-deletion/);
+  assert.match(scripts.join('\n'), /data-pe-lifecycle-decision/);
+  assert.match(scripts.join('\n'), /lifecycle-requests\/\$\{encodeURIComponent\(target\.dataset\.lifecycleId\)\}\/decision/);
+});
+
 test('activity tabs expose Verify only for milestone-driving activity with a pending request', () => {
   const linkedCard = {
     viewer_side: 'Consultant',

@@ -9155,8 +9155,9 @@ const progressModelDeps = {
   destroyAsset: (id, resourceType) => destroyStoredAsset({ id, resourceType, r2Storage, cloudinary }),
   isProjectMember: (projectId, userId, role) => userHasProjectAccess(userId, role, projectId),
   wcSide, isWCLeader, sideRoles, flowKey,
-  notify: ({ projectId, entityId, entityType, message, actorId, actorRole, recipients }) =>
-    notifyRecordUsers({ projectId, recordId: entityId, table: entityType, message, actorId, actorRole, recipients }),
+ projectRecipients: (projectId) => getProjectRecipientKeys(projectId, null, null),
+ notify: ({ projectId, entityId, entityType, message, actorId, actorRole, recipients, email, emailSubject }) =>
+   notifyRecordUsers({ projectId, recordId: entityId, table: entityType, message, actorId, actorRole, recipients, email, emailSubject }),
 };
 registerActivityRoutes(app, progressModelDeps);
 registerReportRoutes(app, progressModelDeps);
@@ -9723,15 +9724,26 @@ app.put('/api/work-center/:taskId', authenticateToken,
 
     const side = wcSide(role);
     const taskCheck = await pool.query(
-      `SELECT id, side, activity_id, linked_file_id, report_mode, report_template_id
-       FROM workspace_work_center
-       WHERE id = $1 AND project_id = $2`,
+      `SELECT w.id, w.side, w.activity_id, w.linked_file_id, w.report_mode, w.report_template_id,
+              w.title, w.description, w.work_package, w.priority, w.status AS task_status,
+              pe.title AS activity_title, pe.status AS activity_status,
+              pe.certified_progress_pct, pe.drives_milestone
+       FROM workspace_work_center w
+       LEFT JOIN planning_execution pe ON pe.id = w.activity_id
+       WHERE w.id = $1 AND w.project_id = $2`,
       [taskId, projectId]
     );
     if (!taskCheck.rows.length)
       return res.status(404).json({ error: 'Task not found.' });
     if (taskCheck.rows[0].side !== side)
       return res.status(403).json({ error: 'You cannot edit tasks from another side.' });
+    const taskBefore = taskCheck.rows[0];
+    if (taskBefore.activity_id != null && taskBefore.activity_status === 'closed')
+      return res.status(409).json({ error: 'Tasks in a closed activity cannot be edited.' });
+    const certifiedActivity = taskBefore.activity_id != null
+      && taskBefore.drives_milestone && Number(taskBefore.certified_progress_pct) > 0;
+    if (certifiedActivity && ['completed', 'closed'].includes(taskBefore.activity_status))
+      return res.status(409).json({ error: 'This certified activity must be reopened by a consultant before its tasks can be edited.' });
 
     const {
       title, description, work_package, assigned_members,
@@ -9848,8 +9860,33 @@ app.put('/api/work-center/:taskId', authenticateToken,
           field.replace(/^location_/, ''), value,
         ])),
       })]);
+    if (certifiedActivity) {
+      await client.query(
+        `INSERT INTO activity_change_history
+           (project_id, activity_id, action, actor_id, actor_role, before_state, after_state)
+         VALUES ($1,$2,'edited',$3,$4,$5::jsonb,$6::jsonb)`,
+        [projectId, taskBefore.activity_id, user_id, role,
+          JSON.stringify({ task: { id: taskId, title: taskBefore.title, description: taskBefore.description,
+            work_package: taskBefore.work_package, priority: taskBefore.priority, status: taskBefore.task_status } }),
+          JSON.stringify({ task: { id: taskId, title: title ?? taskBefore.title, description: description ?? taskBefore.description,
+            work_package: work_package ?? taskBefore.work_package, priority: priority ?? taskBefore.priority,
+            status: status ?? taskBefore.task_status } })]);
+    }
     await client.query('COMMIT');
     uploads.keepAll();
+    if (certifiedActivity) {
+      let recipients = [];
+      try {
+        recipients = await getProjectRecipientKeys(projectId, null, null);
+      } catch (notificationError) {
+        console.error('PUT /api/work-center/:taskId: could not load activity notification recipients', notificationError);
+      }
+      await notifyRecordUsers({
+        projectId, recordId: taskBefore.activity_id, table: 'activity_lifecycle_requests',
+        actorId: user_id, actorRole: role, recipients, email: true, emailSubject: 'Certified activity updated',
+        message: `Task "${taskBefore.title}" in certified milestone-driving activity "${taskBefore.activity_title}" was edited by ${role}. Review its activity history.`,
+      });
+    }
     if (replacedFileId) {
       for (const resourceType of ['raw', 'image', 'video']) {
         try {

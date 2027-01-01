@@ -110,3 +110,21 @@ The app appears to send browser requests to its Node.js backend, which connects
 to PostgreSQL using `DATABASE_URL`. The actual Render database role has not
 been confirmed. RLS has not been enabled; do not enable it globally without
 designing and testing policies that work with the app's custom JWT login.
+
+## Pending activity-lifecycle migration protections
+
+The local migration `migrations/2027-01-01-activity-lifecycle-workflow.sql`
+now enables RLS on its two new tables without adding browser/API policies,
+revokes table and sequence privileges from `PUBLIC`, `anon`, and
+`authenticated` (when those Supabase roles exist), and validates lifecycle
+identities and state transitions with database triggers. Activity change
+history rejects direct updates and deletes; parent activity/project deletion
+may still detach or remove related rows through foreign-key actions.
+
+These are migration contents, **not changes confirmed as applied**. Before
+deployment, verify the Render `DATABASE_URL` role: it must own the new tables
+or have `BYPASSRLS` and the required table/sequence privileges, or the backend
+routes will fail closed under RLS. After applying the migration, check RLS is
+enabled, inspect effective grants for `anon`/`authenticated`, and test the
+backend role's lifecycle reads and writes. Do not grant the browser roles
+access to these tables as a workaround.
