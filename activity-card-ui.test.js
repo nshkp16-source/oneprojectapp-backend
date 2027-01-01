@@ -352,6 +352,21 @@ test('activity Preview fetches the current-month report and opens the generated 
   assert.match(opened[0][1], /^Activity_Progress_/);
 });
 
+test('prepared activity report bypasses missing IDs when generating the selected PDF package', async () => {
+  const context = {
+    _peL: (english) => english,
+    _peCurrentMonthPeriod: () => ({ from: '2026-12-01', to: '2026-12-25' }),
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  const result = await vm.runInContext(`_pePreparePeriodActivityReport(
+    { activity: { title: 'Bridge deck' } },
+    { preparedReport: { report: { activity: { title: 'Bridge deck' } }, period: { from: '2026-12-01', to: '2026-12-25' } } }
+  )`, context);
+  assert.equal(result.period.from, '2026-12-01');
+  assert.equal(result.report.activity.title, 'Bridge deck');
+});
+
 test('task-report event choices make Nothing exclusive and reveal only selected fields', () => {
   const dom = new JSDOM(`<section id="panel">
     <fieldset data-wc-site-events="4">
