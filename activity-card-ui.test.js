@@ -730,10 +730,18 @@ test('milestone breakdown requests use the formal letter dialog and consultant-o
   assert.equal((dashboard.match(/_peAskActivityLetter\(\s*'Request activity breakdown'/g) || []).length, 2);
   assert.match(dashboard, /plainText: true, validationMessage: 'Describe the requested breakdown/);
   assert.doesNotMatch(dashboard, /prompt\('Describe (the activity )?breakdown/);
-  assert.match(dashboard, /class="sc-btn sc-btn-primary" data-p3-request-breakdown/);
-  assert.match(dashboard, /class="rc-btn rc-btn--sm" data-wf-breakdown/);
+  assert.match(dashboard, /class="rc-btn rc-btn--primary" data-p3-request-breakdown/);
+  assert.match(dashboard, /class="rc-btn rc-btn--primary" data-wf-breakdown/);
   assert.match(dashboard, /const canManage = card\.viewer_side === 'Consultant'[\s\S]*\$\{canManage \? '<button type="button" class="rc-btn rc-btn--sm rc-btn--warn" data-wf-withdraw-breakdown/);
   assert.match(dashboard, /options\.validationMessage \|\| 'Please write at least 10 characters/);
+});
+
+test('certified activity deletion requests use the same letter editor instead of a browser prompt', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /'Request deletion of certified activity'[\s\S]*plainText: true,[\s\S]*maxCharacters: 1000/);
+  assert.match(dashboard, /request_type: 'delete', note \}/);
+  assert.doesNotMatch(dashboard, /window\.prompt\('Why should this certified activity be deleted\?'/);
+  assert.match(dashboard, /options\.maxCharactersMessage \|\| `Keep the note to \$\{options\.maxCharacters\} characters or fewer\.`/);
 });
 
 test('reopening a linked activity reopens its milestone and protects certified milestone links', () => {
