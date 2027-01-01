@@ -8458,14 +8458,32 @@ app.post('/api/save-schedule', authenticateToken, upload.any(), requireProjectLi
     const schedRes = await client.query(`INSERT INTO project_schedules (project_id,planned_start,planned_finish,total_duration,location,created_by_user_id,created_by_role) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (project_id) DO UPDATE SET planned_start=EXCLUDED.planned_start,planned_finish=EXCLUDED.planned_finish,total_duration=EXCLUDED.total_duration,location=COALESCE(EXCLUDED.location, project_schedules.location),updated_at=now() RETURNING *`, [projectId,tl.start,tl.finish,tl.duration,location,req.user.user_id,req.user.role]);
     const schedId = schedRes.rows[0].id;
     for (const dbId of deletedIds) {
-      const check = await client.query('SELECT executed FROM milestones WHERE id=$1 AND schedule_id=$2', [dbId, schedId]);
+      const check = await client.query('SELECT executed FROM milestones WHERE id=$1 AND schedule_id=$2 FOR UPDATE', [dbId, schedId]);
       if (!check.rows.length) continue;
+      const certifiedActivity = await client.query(
+        `SELECT id FROM planning_execution
+         WHERE project_id = $1 AND baseline_milestone_id = $2 AND certified_progress_pct > 0
+         LIMIT 1`, [projectId, dbId]);
+      if (certifiedActivity.rows.length) {
+        const error = new Error('Cannot remove this milestone while it has certified linked activities. Reassign them first.');
+        error.status = 409;
+        throw error;
+      }
       if (parseFloat(check.rows[0].executed) > 0) { console.warn(`[save-schedule] Skipping delete of milestone ${dbId}: has recorded progress`); continue; }
       await client.query('DELETE FROM milestones WHERE id=$1 AND schedule_id=$2', [dbId, schedId]);
     }
     for (const dbId of deletedAddlIds) {
-      const check = await client.query('SELECT executed FROM additional_milestones WHERE id=$1 AND schedule_id=$2', [dbId, schedId]);
+      const check = await client.query('SELECT executed FROM additional_milestones WHERE id=$1 AND schedule_id=$2 FOR UPDATE', [dbId, schedId]);
       if (!check.rows.length) continue;
+      const certifiedActivity = await client.query(
+        `SELECT id FROM planning_execution
+         WHERE project_id = $1 AND additional_milestone_id = $2 AND certified_progress_pct > 0
+         LIMIT 1`, [projectId, dbId]);
+      if (certifiedActivity.rows.length) {
+        const error = new Error('Cannot remove this milestone while it has certified linked activities. Reassign them first.');
+        error.status = 409;
+        throw error;
+      }
       if (parseFloat(check.rows[0].executed) > 0) { console.warn(`[save-schedule] Skipping delete of additional milestone ${dbId}: has recorded progress`); continue; }
       await client.query('DELETE FROM additional_milestones WHERE id=$1 AND schedule_id=$2', [dbId, schedId]);
     }
@@ -8560,7 +8578,12 @@ app.post('/api/save-schedule', authenticateToken, upload.any(), requireProjectLi
     const amRows2 = await pool.query(`SELECT am.*,COALESCE(json_agg(json_build_object('date',e.report_date,'qty',e.qty_executed,'remarks',e.remarks,'cumulative',e.cumulative_after_entry) ORDER BY e.report_date) FILTER (WHERE e.id IS NOT NULL),'[]') AS entries,COALESCE(json_agg(DISTINCT jsonb_build_object('fileName',a.file_name,'url',a.cloudinary_url)) FILTER (WHERE a.id IS NOT NULL),'[]') AS attachments FROM additional_milestones am LEFT JOIN additional_milestone_progress_entries e ON e.additional_milestone_id=am.id LEFT JOIN additional_milestone_attachments a ON a.additional_milestone_id=am.id WHERE am.schedule_id=$1 GROUP BY am.id ORDER BY am.sort_order`, [schedId]);
     const mapExtMs = ms => ({ id:ms.id,title:ms.title,description:ms.description,start:ms.planned_start,end:ms.planned_end,quantity:ms.quantity,unit:ms.unit,dep:ms.depends_on_baseline||null,weight_pct:ms.weight_pct,float_days:ms.float_days,is_critical:ms.is_critical,executed:ms.executed,progress_pct:ms.progress_pct,activity_status:ms.activity_status,entries:ms.entries,fileName:ms.attachments?.[0]?.fileName||null,attachmentUrl:ms.attachments?.[0]?.url||null,added_via_extension:true });
     res.json({ success:true,schedule:{ id:schedId,timeline:{start:tl.start,finish:tl.finish,duration:tl.duration},location:savedLocation,milestones:freshMs.rows.map(ms=>({id:ms.id,title:ms.title,description:ms.description,start:ms.planned_start,end:ms.planned_end,quantity:ms.quantity,unit:ms.unit,dep:ms.depends_on||'None',weight_pct:ms.weight_pct,float_days:ms.float_days,is_critical:ms.is_critical,executed:ms.executed,progress_pct:ms.progress_pct,activity_status:ms.activity_status,entries:ms.entries,fileName:ms.attachments?.[0]?.fileName||null,attachmentUrl:ms.attachments?.[0]?.url||null})),extension_milestones:amRows2.rows.map(mapExtMs),extensions:extRows2.rows } });
-  } catch (err) { await client.query('ROLLBACK'); console.error('[POST /api/save-schedule]', err); res.status(500).json({ error: 'Failed to save schedule' }); } finally { client.release(); }
+  } catch (err) {
+    await client.query('ROLLBACK');
+    if (err.status === 409) return res.status(409).json({ error: err.message });
+    console.error('[POST /api/save-schedule]', err);
+    res.status(500).json({ error: 'Failed to save schedule' });
+  } finally { client.release(); }
 });
 
 app.post('/api/report-progress', authenticateToken, upload.single('attachment'), requireProjectLifecycleWrite, async (req, res) => {

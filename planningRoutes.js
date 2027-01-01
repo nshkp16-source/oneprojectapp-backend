@@ -181,8 +181,7 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
      ORDER BY v.activity_id, v.decided_at DESC, v.id DESC`, [drivers.map((a) => a.id)])).rows : []).map((row) => [row.activity_id, row]));
 
   const derived = milestoneDerivedProgress(acts);
-  const effective = effectiveMilestoneProgress({ derived, override: ms.override_pct, breakdownOpen: !!open });
-  const executed = Number(ms.quantity) > 0 ? round3((effective / 100) * Number(ms.quantity)) : null;
+  const rawEffective = effectiveMilestoneProgress({ derived, override: ms.override_pct, breakdownOpen: !!open });
   const openRework = (await client.query(
     `SELECT 1
      FROM rework_items r
@@ -195,7 +194,9 @@ async function syncMilestone(client, kind, milestoneId, actor = null) {
   const completion = ms.progress_source === 'activities'
     ? canCompleteMilestone({ activities: acts, breakdownOpen: !!open, overrideActive: ms.override_pct != null, openRework })
     : { ok: false };
-  const shouldComplete = completion.ok && effective >= 100;
+  const shouldComplete = completion.ok && rawEffective >= 100;
+  const effective = !shouldComplete && rawEffective >= 100 ? 99.99 : rawEffective;
+  const executed = Number(ms.quantity) > 0 ? round3((effective / 100) * Number(ms.quantity)) : null;
   const shouldReopen = ms.progress_source === 'activities'
     && ms.activity_status === 'completed' && !shouldComplete;
   const activityStatus = shouldComplete ? 'completed'
@@ -420,7 +421,7 @@ function registerActivityRoutes(app, deps) {
     title: row.title, description: row.description, done_when: row.done_when,
     start_date: dateOnly(row.start_date), end_date: dateOnly(row.end_date),
     activity_type: row.activity_type, planned_quantity: row.planned_quantity,
-    unit: row.unit, status: row.status,
+    unit: row.unit, status: row.status, certified_progress_pct: row.certified_progress_pct,
   });
 
   async function saveAttachments(db, files, { projectId, entityType, entityId, userId, role }, uploads, retainImmediately = false) {
@@ -1419,6 +1420,7 @@ function registerActivityRoutes(app, deps) {
       const progressBefore = activityProgress(existing);
       const progressAfter = activityProgress([...existing.map((t, i) => ({ weight_pct: after[i], progress_pct: t.progress_pct })),
                                               { weight_pct: after[after.length - 1], progress_pct: 0 }]);
+      const certifiedProgressAfter = Math.min(Number(act.certified_progress_pct) || 0, progressAfter);
       const summary = {
         weights: [...existing.map((t, i) => ({ task_id: t.id, title: t.title, before: Number(t.weight_pct), after: after[i] })),
                   { task_id: null, title: String(task.title).trim(), before: null, after: after[after.length - 1] }],
@@ -1475,7 +1477,10 @@ function registerActivityRoutes(app, deps) {
          JSON.stringify([...existing.map((t, i) => ({ task_id: t.id, weight_pct: after[i] })), { task_id: created.id, weight_pct: newWeight }]),
          progressBefore, progressAfter]);
 
-      await client.query(`UPDATE planning_execution SET progress_pct = $2, updated_at = NOW() WHERE id = $1`, [activityId, progressAfter]);
+      await client.query(
+        `UPDATE planning_execution
+         SET progress_pct = $2, certified_progress_pct = $3, updated_at = NOW()
+         WHERE id = $1`, [activityId, progressAfter, certifiedProgressAfter]);
       if (certifiedDriver(act)) {
         await client.query(
           `INSERT INTO activity_change_history
@@ -1484,10 +1489,16 @@ function registerActivityRoutes(app, deps) {
           [act.project_id, activityId, userId, role, JSON.stringify({
             activity: activityState(act), task_count: existing.length,
           }), JSON.stringify({
-            activity: { ...activityState(act), progress_pct: progressAfter },
+            activity: { ...activityState(act), certified_progress_pct: certifiedProgressAfter },
             task_added: { id: created.id, title: created.title, weight_pct: newWeight },
             task_count: existing.length + 1,
           })]);
+      }
+      let milestone = null;
+      if (certifiedDriver(act)) {
+        const milestoneKind = act.baseline_milestone_id ? 'baseline' : 'additional';
+        milestone = await syncMilestone(client, milestoneKind,
+          act[`${milestoneKind}_milestone_id`], { id: userId, role });
       }
       await client.query('COMMIT');
       uploads.keepAll();
@@ -1497,7 +1508,7 @@ function registerActivityRoutes(app, deps) {
           'Certified activity updated');
       notifyAssigned(deps, { projectId: act.project_id, userId, role }, act.title,
         [{ ...created, assigned_members: parseJson(created.assigned_members, [], 'assigned_members') }]).catch(() => {});
-      return res.status(201).json({ success: true, task: created, ...visibleSummary });
+      return res.status(201).json({ success: true, task: created, milestone, ...visibleSummary });
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       await uploads.discard();
@@ -1686,7 +1697,10 @@ function registerActivityRoutes(app, deps) {
       if (!['completed', 'closed'].includes(activity.status))
         throw new HttpError(409, 'This activity is not completed or closed.');
       const updated = (await client.query(
-        `UPDATE planning_execution SET status = 'ongoing', updated_at = NOW()
+        `UPDATE planning_execution
+         SET status = 'ongoing',
+             certified_progress_pct = LEAST(certified_progress_pct, GREATEST(0, COALESCE(progress_pct, 0) - 0.01)),
+             updated_at = NOW()
          WHERE id = $1 RETURNING *`, [activityId])).rows[0];
       await client.query(
         `INSERT INTO activity_change_history
@@ -1694,11 +1708,17 @@ function registerActivityRoutes(app, deps) {
          VALUES ($1,$2,'reopened',$3,$4,$5::jsonb,$6::jsonb,$7)`,
         [projectId, activityId, userId, role, JSON.stringify(activityState(activity)),
           JSON.stringify(activityState(updated)), noteHtml]);
+      const milestoneKind = updated.baseline_milestone_id ? 'baseline'
+        : updated.additional_milestone_id ? 'additional' : null;
+      const milestone = milestoneKind
+        ? await syncMilestone(client, milestoneKind,
+          updated[`${milestoneKind}_milestone_id`], { id: userId, role })
+        : null;
       await client.query('COMMIT');
       await notifyLifecycle(projectId, activityId, userId, role,
         `Consultant reopened certified activity "${activity.title}" and recorded instructions about unfinished work.`,
         'Certified activity reopened');
-      return res.json({ success: true, activity: updated });
+      return res.json({ success: true, activity: updated, milestone });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       return fail(res, error, 'POST activity reopen:');
@@ -1751,9 +1771,13 @@ function registerActivityRoutes(app, deps) {
          WHERE id = $1 RETURNING *`,
         [requestId, status, userId, role, decisionNote, request.request_type, noteHtml || null, scheduledAt])).rows[0];
       let updatedActivity = activity;
+      let milestone = null;
       if (status === 'approved' && request.request_type === 'reopen') {
         updatedActivity = (await client.query(
-          `UPDATE planning_execution SET status = 'ongoing', updated_at = NOW()
+          `UPDATE planning_execution
+           SET status = 'ongoing',
+               certified_progress_pct = LEAST(certified_progress_pct, GREATEST(0, COALESCE(progress_pct, 0) - 0.01)),
+               updated_at = NOW()
            WHERE id = $1 RETURNING *`, [activityId])).rows[0];
         await client.query(
           `INSERT INTO activity_change_history
@@ -1761,6 +1785,12 @@ function registerActivityRoutes(app, deps) {
            VALUES ($1,$2,$3,'reopened',$4,$5,$6::jsonb,$7::jsonb,$8)`,
           [projectId, activityId, requestId, userId, role, JSON.stringify(activityState(activity)),
             JSON.stringify(activityState(updatedActivity)), noteHtml]);
+        const milestoneKind = updatedActivity.baseline_milestone_id ? 'baseline'
+           : updatedActivity.additional_milestone_id ? 'additional' : null;
+        if (milestoneKind) {
+           milestone = await syncMilestone(client, milestoneKind,
+             updatedActivity[`${milestoneKind}_milestone_id`], { id: userId, role });
+        }
       }
       await client.query('COMMIT');
       const message = decision === 'reject'
@@ -1771,7 +1801,7 @@ function registerActivityRoutes(app, deps) {
       await notifyLifecycle(projectId, requestId, userId, role, message,
         decision === 'reject' ? 'Activity request declined' : request.request_type === 'delete'
           ? 'Activity deletion approved' : 'Activity reopened', 'activity_lifecycle_request');
-      return res.json({ success: true, request: updatedRequest, activity: updatedActivity });
+      return res.json({ success: true, request: updatedRequest, activity: updatedActivity, milestone });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       return fail(res, error, 'POST activity lifecycle decision:');

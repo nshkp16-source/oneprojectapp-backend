@@ -64,6 +64,23 @@ test('sync reopens a completed milestone when new or reopened driving work is in
   assert.equal(update.params[5], true);
 });
 
+test('sync keeps a milestone open after a consultant reopens previously certified activity', async () => {
+  const client = fakeClient({
+    milestone: {
+      id: 1, project_id: 5, quantity: 100, progress_source: 'activities',
+      activity_status: 'completed', completed_at: '2026-12-01T00:00:00Z', override_pct: null,
+    },
+    activities: [{ ...drivingActivity(10, 100, 99.99), status: 'ongoing' }],
+  });
+
+  const result = await syncMilestone(client, 'baseline', 1);
+  assert.equal(result.progress_pct, 99.99);
+  assert.equal(result.activity_status, 'in_progress');
+  const update = client.statements.find(({ statement }) => statement.startsWith('UPDATE milestones SET derived_progress_pct'));
+  assert.equal(update.params[4], 'in_progress');
+  assert.equal(update.params[5], true);
+});
+
 test('sync does not complete a derived milestone while rework is open', async () => {
   const client = fakeClient({
     milestone: {

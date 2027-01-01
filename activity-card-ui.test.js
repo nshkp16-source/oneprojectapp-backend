@@ -8,6 +8,7 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
 const planningRoutes = fs.readFileSync(new URL('./planningRoutes.js', import.meta.url), 'utf8');
+const serverSource = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
 test('dashboard modal markup closes before the main layout and CSS contains no JavaScript', () => {
   const modalStart = html.indexOf('<div id="errorFormModal"');
@@ -722,6 +723,19 @@ test('lifecycle request notifications route reviewers to the activity Requests t
   assert.match(dashboard, /sessionStorage\.setItem\(`pe-activity-tab-\$\{activityId\}`, 'requests'\)/);
   assert.match(dashboard, /data-pe-lifecycle-request="\$\{escapeHtml\(String\(item\.id\)\)\}"/);
   assert.match(dashboard, /type === 'lifecycle-request'[\s\S]*data-pe-tab="requests"/);
+});
+
+test('reopening a linked activity reopens its milestone and protects certified milestone links', () => {
+  assert.match(planningRoutes, /certified_progress_pct = LEAST\(certified_progress_pct, GREATEST\(0, COALESCE\(progress_pct, 0\) - 0\.01\)\)/);
+  assert.match(planningRoutes, /const milestone = milestoneKind[\s\S]*?await syncMilestone/);
+  assert.match(planningRoutes, /SET progress_pct = \$2, certified_progress_pct = \$3/);
+  const start = serverSource.indexOf("app.post('/api/save-schedule'");
+  const end = serverSource.indexOf("app.post('/api/report-progress'", start);
+  const saveSchedule = serverSource.slice(start, end);
+  assert.match(saveSchedule, /baseline_milestone_id = \$2 AND certified_progress_pct > 0/);
+  assert.match(saveSchedule, /additional_milestone_id = \$2 AND certified_progress_pct > 0/);
+  assert.match(saveSchedule, /if \(err\.status === 409\) return res\.status\(409\)/);
+  assert.match(html, /errBody\.message \|\| errBody\.error \|\| `HTTP \$\{res\.status\}`/);
 });
 
 test('reopening approval collects one required instructions note without a second prompt', () => {
