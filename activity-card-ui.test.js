@@ -689,8 +689,15 @@ test('certified activity cards expose lifecycle controls only when permitted', (
   assert.match(markup, /data-pe-request-reopen/);
   assert.match(markup, /data-pe-request-deletion/);
   assert.match(markup, /data-pe-confirm-deletion/);
-  assert.match(markup, /Supporting files:[\s\S]*remaining-work\.jpg/);
+  assert.match(markup, /data-pe-tab="requests" aria-selected="true"/);
+  assert.match(markup, /data-pe-pane="requests" style="display:block;"/);
+  assert.match(markup, /Attachments:[\s\S]*download="remaining-work\.jpg"/);
+  assert.doesNotMatch(markup, /href="https:\/\/files\.test\/remaining-work\.jpg" target=/);
   assert.doesNotMatch(markup, /data-pe-direct-reopen|data-pe-cancel-deletion/);
+  const consultantMarkup = render({ ...card, viewer_side: 'Consultant', can_request_reopen: false }, 'ConsultantPM');
+  assert.match(consultantMarkup, /data-pe-tab="requests" aria-selected="true"/);
+  assert.match(consultantMarkup, /data-pe-lifecycle-decision="approve"/);
+  assert.match(consultantMarkup, /data-pe-lifecycle-decision="reject"/);
   assert.match(scripts.join('\n'), /data-pe-lifecycle-decision/);
   assert.match(scripts.join('\n'), /lifecycle-requests\/\$\{encodeURIComponent\(target\.dataset\.lifecycleId\)\}\/decision/);
   assert.match(scripts.join('\n'), /data-pe-letter-attachments/);
