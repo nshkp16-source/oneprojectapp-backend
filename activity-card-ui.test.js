@@ -694,6 +694,10 @@ test('certified activity cards expose lifecycle controls only when permitted', (
   assert.match(scripts.join('\n'), /data-pe-lifecycle-decision/);
   assert.match(scripts.join('\n'), /lifecycle-requests\/\$\{encodeURIComponent\(target\.dataset\.lifecycleId\)\}\/decision/);
   assert.match(scripts.join('\n'), /data-pe-letter-attachments/);
+  const reopenHandler = scripts.join('\n').match(
+    /container\.querySelector\('\[data-pe-request-reopen\]'\)\?\.addEventListener\('click', async \(event\) => \{[\s\S]*?\n  \}\);/);
+  assert.ok(reopenHandler);
+  assert.match(reopenHandler[0], /const button = event\.currentTarget;[\s\S]*?await _peAskActivityLetter[\s\S]*?lifecycleAction\(button,/);
 });
 
 test('reopening requests accept bounded evidence uploads and return files only to the requester or consultants', () => {
