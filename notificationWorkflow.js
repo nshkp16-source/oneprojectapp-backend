@@ -124,6 +124,19 @@ async function resolveNotificationTarget({ pool, projectId, entityType, entityId
     }
     const kind = row.baseline_milestone_id ? 'baseline' : 'additional';
     const milestoneId = row.baseline_milestone_id || row.additional_milestone_id;
+    if (entityType === 'milestone_breakdown_request'
+      && ['Contractor', 'Consultant'].includes(viewerSide)) {
+      const milestoneColumn = kind === 'baseline' ? 'baseline_milestone_id' : 'additional_milestone_id';
+      const activity = (await pool.query(
+        `SELECT id, side FROM planning_execution
+         WHERE project_id = $1 AND side = 'Contractor' AND ${milestoneColumn} = $2
+         ORDER BY id LIMIT 1`, [projectId, milestoneId],
+      )).rows[0];
+      if (activity) return {
+        tab: 'planning-execution', type: 'breakdown-request',
+        recordId: activity.id, requestId: Number(entityId), side: activity.side,
+      };
+    }
     const milestoneTable = kind === 'baseline' ? 'milestones' : 'additional_milestones';
     const milestone = (await pool.query(
       `SELECT title FROM ${milestoneTable} WHERE id = $1 AND project_id = $2`,

@@ -119,9 +119,25 @@ test('a contractor opens the activity for its verification notification', async 
   }), { tab: 'planning-execution', type: 'activity', recordId: 41 });
 });
 
-test('milestone breakdown notifications open the milestone detail', async () => {
+test('milestone breakdown notifications open a linked activity Requests tab', async () => {
   const pool = mockPool([
     { sql: 'FROM milestone_breakdown_requests', rows: [{ baseline_milestone_id: 12, additional_milestone_id: null }] },
+    { sql: 'FROM planning_execution', rows: [{ id: 41, side: 'Contractor' }] },
+  ]);
+  assert.deepEqual(await resolveNotificationTarget({
+    pool, projectId: 2, entityType: 'milestone_breakdown_request', entityId: 31,
+    userId: 8, role: 'Contractor', viewerSide: 'Contractor',
+  }), {
+    tab: 'planning-execution',
+    type: 'breakdown-request',
+    recordId: 41, requestId: 31, side: 'Contractor',
+  });
+});
+
+test('milestone breakdown notifications fall back to milestone detail when no linked activity exists', async () => {
+  const pool = mockPool([
+    { sql: 'FROM milestone_breakdown_requests', rows: [{ baseline_milestone_id: 12, additional_milestone_id: null }] },
+    { sql: 'FROM planning_execution', rows: [] },
     { sql: 'FROM milestones', rows: [{ title: 'Foundation' }] },
   ]);
   assert.deepEqual(await resolveNotificationTarget({

@@ -728,6 +728,23 @@ function registerActivityRoutes(app, deps) {
         ...item,
         attachments: lifecycleAttachmentsByRequest.get(String(item.id)) || [],
       }));
+      let breakdownRequest = null;
+      if (viewerSide !== 'Client' && activity.side === 'Contractor' && activity.drives_milestone) {
+        const linkedMilestone = activity.baseline_milestone_id
+          ? { kind: 'baseline', id: activity.baseline_milestone_id, column: 'baseline_milestone_id' }
+          : activity.additional_milestone_id
+            ? { kind: 'additional', id: activity.additional_milestone_id, column: 'additional_milestone_id' }
+            : null;
+        if (linkedMilestone) {
+          breakdownRequest = (await pool.query(
+            `SELECT id, note, requested_at
+             FROM milestone_breakdown_requests
+             WHERE project_id = $1 AND ${linkedMilestone.column} = $2 AND status = 'open'
+             ORDER BY requested_at DESC, id DESC
+             LIMIT 1`, [projectId, linkedMilestone.id])).rows[0] || null;
+          if (breakdownRequest) breakdownRequest.milestone_kind = linkedMilestone.kind;
+        }
+      }
       const changeHistory = (await pool.query(
         `SELECT id, action, actor_id, actor_role, before_state, after_state, note_html, created_at
          FROM activity_change_history
@@ -778,6 +795,7 @@ function registerActivityRoutes(app, deps) {
           && (new Date(activeDeleteNotice.scheduled_at).getTime() <= Date.now())
           && (isActivityCreator(activity, userId, role) || consultantLeader(role))),
         lifecycle_requests: lifecycleRequestsWithAttachments,
+        breakdown_request: breakdownRequest,
         change_history: changeHistory,
         viewer_side: viewerSide,
       });

@@ -708,6 +708,40 @@ test('certified activity cards expose lifecycle controls only when permitted', (
   assert.match(reopenHandler[0], /const button = event\.currentTarget;[\s\S]*?await _peAskActivityLetter[\s\S]*?lifecycleAction\(button,/);
 });
 
+test('milestone breakdown requests appear as collapsed items in the activity Requests tab', () => {
+  const card = {
+    viewer_side: 'Contractor',
+    activity: {
+      id: 45, project_id: 7, title: 'Foundation', side: 'Contractor',
+      drives_milestone: true, baseline_milestone_id: 3, baseline_milestone_title: 'Site preparation',
+      activity_type: 'quantity', planned_quantity: 200, unit: 'm3',
+    },
+    tasks: [], progress_reports: [],
+    breakdown_request: {
+      id: 77, milestone_kind: 'baseline',
+      note: 'Please split excavation and compaction into separate activities.',
+    },
+    lifecycle_requests: [{
+      id: 78, request_type: 'reopen', status: 'pending', request_note: 'Finish the remaining section.',
+      attachments: [],
+    }],
+  };
+  const contractorMarkup = render(card, 'ContractorPM');
+  assert.match(contractorMarkup, /data-pe-tab="requests" aria-selected="true"/);
+  assert.match(contractorMarkup, /data-pe-pane="requests" style="display:block;"/);
+  assert.match(contractorMarkup, /<details data-pe-breakdown-request="77"/);
+  assert.match(contractorMarkup, /Milestone activity breakdown request · Site preparation/);
+  assert.match(contractorMarkup, /<details data-pe-lifecycle-request="78"/);
+  assert.doesNotMatch(contractorMarkup, /<details[^>]*open[^>]*data-pe-(?:breakdown|lifecycle)-request/);
+  assert.doesNotMatch(contractorMarkup, /data-pe-withdraw-breakdown/);
+  const consultantMarkup = render({ ...card, viewer_side: 'Consultant' }, 'ConsultantPM');
+  assert.match(consultantMarkup, /data-pe-withdraw-breakdown="baseline:3"/);
+  assert.match(scripts.join('\n'), /data-pe-withdraw-breakdown[\s\S]*breakdown-request\/withdraw/);
+  assert.match(scripts.join('\n'), /result\.target\.type === 'lifecycle-request' \|\| result\.target\.type === 'breakdown-request'/);
+  assert.match(scripts.join('\n'), /data-pe-breakdown-request="\$\{CSS\.escape\(String\(result\.target\.requestId\)\)\}"/);
+  assert.match(planningRoutes, /SELECT id, note, requested_at[\s\S]*FROM milestone_breakdown_requests[\s\S]*status = 'open'/);
+});
+
 test('reopening requests accept bounded evidence uploads and return files only to the requester or consultants', () => {
   assert.match(planningRoutes, /lifecycle-requests', authenticateToken,\s*upload\.array\('attachments', 10\)/);
   assert.match(planningRoutes, /activity_lifecycle_request_attachments/);
