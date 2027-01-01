@@ -114,8 +114,8 @@ designing and testing policies that work with the app's custom JWT login.
 ## Pending activity-lifecycle migration protections
 
 The local migration `migrations/2027-01-01-activity-lifecycle-workflow.sql`
-now enables RLS on its two new tables without adding browser/API policies,
-revokes table and sequence privileges from `PUBLIC`, `anon`, and
+now enables RLS on its lifecycle, history, and reopening-evidence tables
+without adding browser/API policies. It revokes table and sequence privileges from `PUBLIC`, `anon`, and
 `authenticated` (when those Supabase roles exist), and validates lifecycle
 identities and state transitions with database triggers. Activity change
 history rejects direct updates and deletes; parent activity/project deletion

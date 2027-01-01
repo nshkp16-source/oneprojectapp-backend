@@ -615,7 +615,8 @@ test('certified activity cards expose lifecycle controls only when permitted', (
     can_request_deletion: true,
     can_edit_activity: false,
     lifecycle_requests: [
-      { id: 51, request_type: 'reopen', status: 'pending', request_note: 'Finish the remaining section.' },
+      { id: 51, request_type: 'reopen', status: 'pending', request_note: 'Finish the remaining section.',
+        attachments: [{ file_name: 'remaining-work.jpg', file_url: 'https://files.test/remaining-work.jpg' }] },
       { id: 52, request_type: 'delete', status: 'approved_notice', scheduled_at: '2027-01-04T00:00:00Z' },
     ],
     can_confirm_deletion: true,
@@ -625,9 +626,18 @@ test('certified activity cards expose lifecycle controls only when permitted', (
   assert.match(markup, /data-pe-request-reopen/);
   assert.match(markup, /data-pe-request-deletion/);
   assert.match(markup, /data-pe-confirm-deletion/);
+  assert.match(markup, /Supporting files:[\s\S]*remaining-work\.jpg/);
   assert.doesNotMatch(markup, /data-pe-direct-reopen|data-pe-cancel-deletion/);
   assert.match(scripts.join('\n'), /data-pe-lifecycle-decision/);
   assert.match(scripts.join('\n'), /lifecycle-requests\/\$\{encodeURIComponent\(target\.dataset\.lifecycleId\)\}\/decision/);
+  assert.match(scripts.join('\n'), /data-pe-letter-attachments/);
+});
+
+test('reopening requests accept bounded evidence uploads and return files only to the requester or consultants', () => {
+  assert.match(planningRoutes, /lifecycle-requests', authenticateToken,\s*upload\.array\('attachments', 10\)/);
+  assert.match(planningRoutes, /activity_lifecycle_request_attachments/);
+  assert.match(planningRoutes, /viewerSide === 'Consultant'[\s\S]*requested_by_id/);
+  assert.match(planningRoutes, /Attachments are only supported on reopening requests/);
 });
 
 test('activity tabs expose Verify only for milestone-driving activity with a pending request', () => {

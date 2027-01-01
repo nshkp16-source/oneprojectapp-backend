@@ -33,6 +33,23 @@ CREATE TABLE IF NOT EXISTS activity_lifecycle_requests (
   )
 );
 
+CREATE TABLE IF NOT EXISTS activity_lifecycle_request_attachments (
+  id              BIGSERIAL PRIMARY KEY,
+  project_id      INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  request_id      BIGINT NOT NULL REFERENCES activity_lifecycle_requests(id) ON DELETE CASCADE,
+  file_name       TEXT NOT NULL,
+  file_id         TEXT NOT NULL,
+  file_url        TEXT NOT NULL,
+  mime_type       TEXT,
+  resource_type   TEXT NOT NULL DEFAULT 'raw',
+  uploaded_by_id  INTEGER NOT NULL,
+  uploaded_by_role TEXT NOT NULL
+                    CHECK (uploaded_by_role IN ('Contractor', 'ContractorPM')),
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_activity_lifecycle_request_attachments
+  ON activity_lifecycle_request_attachments (project_id, request_id, created_at, id);
+
 CREATE UNIQUE INDEX IF NOT EXISTS ux_activity_lifecycle_active_request
   ON activity_lifecycle_requests (activity_id, request_type)
   WHERE status IN ('pending', 'approved_notice');
@@ -225,6 +242,42 @@ BEGIN
 END;
 $$;
 
+CREATE OR REPLACE FUNCTION public.guard_activity_lifecycle_request_attachment()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  request_project_id INTEGER;
+  requester_id INTEGER;
+  requester_role TEXT;
+  request_type TEXT;
+  request_status TEXT;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    IF pg_trigger_depth() <= 1 THEN
+      RAISE EXCEPTION 'Reopening request evidence is immutable';
+    END IF;
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+
+  SELECT r.project_id, r.requested_by_id, r.requested_by_role, r.request_type, r.status
+    INTO request_project_id, requester_id, requester_role, request_type, request_status
+    FROM public.activity_lifecycle_requests AS r WHERE r.id = NEW.request_id;
+  IF request_project_id IS DISTINCT FROM NEW.project_id
+     OR requester_id IS DISTINCT FROM NEW.uploaded_by_id
+     OR requester_role IS DISTINCT FROM NEW.uploaded_by_role
+     OR request_type <> 'reopen'
+     OR request_status <> 'pending'
+     OR NOT public.activity_lifecycle_identity_exists(NEW.uploaded_by_role, NEW.uploaded_by_id) THEN
+    RAISE EXCEPTION 'Reopening request evidence must be uploaded by its requester while pending';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
 DO $$
 BEGIN
   DROP TRIGGER IF EXISTS guard_pending_project_mutation ON public.activity_lifecycle_requests;
@@ -235,6 +288,10 @@ BEGIN
   CREATE TRIGGER guard_pending_project_mutation
     BEFORE INSERT OR UPDATE OR DELETE ON public.activity_change_history
     FOR EACH ROW EXECUTE FUNCTION guard_pending_project_mutation();
+  DROP TRIGGER IF EXISTS guard_pending_project_mutation ON public.activity_lifecycle_request_attachments;
+  CREATE TRIGGER guard_pending_project_mutation
+    BEFORE INSERT OR UPDATE OR DELETE ON public.activity_lifecycle_request_attachments
+    FOR EACH ROW EXECUTE FUNCTION guard_pending_project_mutation();
   DROP TRIGGER IF EXISTS guard_activity_lifecycle_request ON public.activity_lifecycle_requests;
   CREATE TRIGGER guard_activity_lifecycle_request
     BEFORE INSERT OR UPDATE OR DELETE ON public.activity_lifecycle_requests
@@ -243,6 +300,10 @@ BEGIN
   CREATE TRIGGER guard_activity_change_history
     BEFORE INSERT OR UPDATE OR DELETE ON public.activity_change_history
     FOR EACH ROW EXECUTE FUNCTION public.guard_activity_change_history();
+  DROP TRIGGER IF EXISTS guard_activity_lifecycle_request_attachment ON public.activity_lifecycle_request_attachments;
+  CREATE TRIGGER guard_activity_lifecycle_request_attachment
+    BEFORE INSERT OR UPDATE OR DELETE ON public.activity_lifecycle_request_attachments
+    FOR EACH ROW EXECUTE FUNCTION public.guard_activity_lifecycle_request_attachment();
 END;
 $$;
 
@@ -251,11 +312,12 @@ $$;
 -- responsible for access; verify that role bypasses RLS before deploying this migration.
 ALTER TABLE public.activity_lifecycle_requests ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_change_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.activity_lifecycle_request_attachments ENABLE ROW LEVEL SECURITY;
 
 REVOKE ALL PRIVILEGES ON TABLE public.activity_lifecycle_requests,
-  public.activity_change_history FROM PUBLIC;
+  public.activity_change_history, public.activity_lifecycle_request_attachments FROM PUBLIC;
 REVOKE ALL PRIVILEGES ON SEQUENCE public.activity_lifecycle_requests_id_seq,
-  public.activity_change_history_id_seq FROM PUBLIC;
+  public.activity_change_history_id_seq, public.activity_lifecycle_request_attachments_id_seq FROM PUBLIC;
 
 DO $$
 DECLARE
@@ -264,14 +326,15 @@ BEGIN
   FOREACH api_role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = api_role) THEN
       EXECUTE format(
-        'REVOKE ALL PRIVILEGES ON TABLE public.activity_lifecycle_requests, public.activity_change_history FROM %I',
+        'REVOKE ALL PRIVILEGES ON TABLE public.activity_lifecycle_requests, public.activity_change_history, public.activity_lifecycle_request_attachments FROM %I',
         api_role);
       EXECUTE format(
-        'REVOKE ALL PRIVILEGES ON SEQUENCE public.activity_lifecycle_requests_id_seq, public.activity_change_history_id_seq FROM %I',
+        'REVOKE ALL PRIVILEGES ON SEQUENCE public.activity_lifecycle_requests_id_seq, public.activity_change_history_id_seq, public.activity_lifecycle_request_attachments_id_seq FROM %I',
         api_role);
       EXECUTE format('REVOKE EXECUTE ON FUNCTION public.activity_lifecycle_identity_exists(TEXT, INTEGER) FROM %I', api_role);
       EXECUTE format('REVOKE EXECUTE ON FUNCTION public.guard_activity_lifecycle_request() FROM %I', api_role);
       EXECUTE format('REVOKE EXECUTE ON FUNCTION public.guard_activity_change_history() FROM %I', api_role);
+      EXECUTE format('REVOKE EXECUTE ON FUNCTION public.guard_activity_lifecycle_request_attachment() FROM %I', api_role);
     END IF;
   END LOOP;
 END;
@@ -280,5 +343,6 @@ $$;
 REVOKE EXECUTE ON FUNCTION public.activity_lifecycle_identity_exists(TEXT, INTEGER) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.guard_activity_lifecycle_request() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION public.guard_activity_change_history() FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.guard_activity_lifecycle_request_attachment() FROM PUBLIC;
 
 COMMIT;

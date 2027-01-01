@@ -704,6 +704,28 @@ function registerActivityRoutes(app, deps) {
          FROM activity_lifecycle_requests
          WHERE activity_id = $1 AND project_id = $2
          ORDER BY requested_at DESC, id DESC LIMIT 20`, [activityId, projectId])).rows;
+      const visibleLifecycleRequestIds = lifecycleRequests
+        .filter((item) => item.request_type === 'reopen' && (
+          viewerSide === 'Consultant'
+          || (String(item.requested_by_id) === String(userId) && item.requested_by_role === role)))
+        .map((item) => String(item.id));
+      const lifecycleAttachmentsByRequest = new Map();
+      if (visibleLifecycleRequestIds.length) {
+        const requestAttachments = (await pool.query(
+          `SELECT id, request_id, file_name, file_url, mime_type, created_at
+           FROM activity_lifecycle_request_attachments
+           WHERE project_id = $1 AND request_id = ANY($2::bigint[])
+           ORDER BY created_at, id`, [projectId, visibleLifecycleRequestIds])).rows;
+        for (const attachment of requestAttachments) {
+          const key = String(attachment.request_id);
+          if (!lifecycleAttachmentsByRequest.has(key)) lifecycleAttachmentsByRequest.set(key, []);
+          lifecycleAttachmentsByRequest.get(key).push(attachment);
+        }
+      }
+      const lifecycleRequestsWithAttachments = lifecycleRequests.map((item) => ({
+        ...item,
+        attachments: lifecycleAttachmentsByRequest.get(String(item.id)) || [],
+      }));
       const changeHistory = (await pool.query(
         `SELECT id, action, actor_id, actor_role, before_state, after_state, note_html, created_at
          FROM activity_change_history
@@ -753,7 +775,7 @@ function registerActivityRoutes(app, deps) {
         can_confirm_deletion: Boolean(activeDeleteNotice && activity.status !== 'closed'
           && (new Date(activeDeleteNotice.scheduled_at).getTime() <= Date.now())
           && (isActivityCreator(activity, userId, role) || consultantLeader(role))),
-        lifecycle_requests: lifecycleRequests,
+        lifecycle_requests: lifecycleRequestsWithAttachments,
         change_history: changeHistory,
         viewer_side: viewerSide,
       });
@@ -1563,8 +1585,9 @@ function registerActivityRoutes(app, deps) {
   }
 
   app.post('/api/planning-execution/:activityId/lifecycle-requests', authenticateToken,
-    requireProjectLifecycleWrite, async (req, res) => {
+    upload.array('attachments', 10), requireProjectLifecycleWrite, async (req, res) => {
     let client;
+    const uploads = createCloudinaryUploadTracker(deps);
     try {
       const { user_id: userId, role } = req.user;
       const projectId = Number(req.body?.projectId);
@@ -1577,6 +1600,8 @@ function registerActivityRoutes(app, deps) {
         throw new HttpError(400, 'Choose a deletion or reopening request.');
       if (!note || note.length > 1000)
         throw new HttpError(400, 'Enter a short reason of up to 1000 characters.');
+      if (requestType !== 'reopen' && req.files?.length)
+        throw new HttpError(400, 'Attachments are only supported on reopening requests.');
       client = await pool.connect();
       await client.query('BEGIN');
       const activity = (await client.query(
@@ -1604,13 +1629,31 @@ function registerActivityRoutes(app, deps) {
            (project_id, activity_id, request_type, requested_by_id, requested_by_role, request_note)
          VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
         [projectId, activityId, requestType, userId, role, note])).rows[0];
+      const attachments = [];
+      for (const file of req.files || []) {
+        const uploaded = await uploads.upload(file.buffer, file.originalname,
+          'planning_execution/lifecycle-requests', file.mimetype);
+        if (!uploaded?.secure_url || !uploaded?.public_id)
+          throw new HttpError(502, 'A reopening request attachment could not be stored.');
+        const attachment = (await client.query(
+          `INSERT INTO activity_lifecycle_request_attachments
+             (project_id, request_id, file_name, file_id, file_url, mime_type,
+              resource_type, uploaded_by_id, uploaded_by_role)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           RETURNING id, file_name, file_url, mime_type, created_at`,
+          [projectId, request.id, file.originalname, uploaded.public_id, uploaded.secure_url,
+            file.mimetype || null, uploaded.resource_type || 'raw', userId, role])).rows[0];
+        attachments.push(attachment);
+      }
       await client.query('COMMIT');
+      uploads.keepAll();
       await notifyLifecycle(projectId, request.id, userId, role,
         `${role} requested ${requestType === 'delete' ? 'deletion' : 'reopening'} of certified activity "${activity.title}": ${note}`,
         requestType === 'delete' ? 'Activity deletion requested' : 'Activity reopening requested');
-      return res.status(201).json({ success: true, request });
+      return res.status(201).json({ success: true, request: { ...request, attachments } });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});
+      await uploads.discard();
       if (error.code === '23505')
         return fail(res, new HttpError(409, 'There is already an open request of this type for the activity.'), 'POST activity lifecycle request:');
       return fail(res, error, 'POST activity lifecycle request:');
