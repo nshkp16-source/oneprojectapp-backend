@@ -248,7 +248,7 @@ const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peAct
   '_peActivityReportTaskItems', '_peBuildSystemTaskReportPdf', '_peSystemTaskReportsInPeriod',
   '_peRecentActivityPhotos', '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
   '_peCurrentMonthPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
-  '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
+  '_peDownloadActivityReportPdf', '_peAppendReportPdfs', '_peBuildSystemTaskReportPdf', '_wcDownloadTaskPdf',
   '_peSimplePdf', '_peInsertActivityReportCover',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
@@ -308,8 +308,10 @@ test('merged activity progress PDFs put a cover before the generated report page
 
 test('system task report appendix contains only approved system reports in the requested period', async () => {
   const context = {
-    window: { PDFLib: { PDFDocument, StandardFonts } },
+    window: { PDFLib: { PDFDocument, StandardFonts, rgb } },
     _peL: (english) => english,
+    _pePdfLabel: (key) => key,
+    _peDay: (value) => String(value || ''),
   };
   vm.createContext(context);
   vm.runInContext(source, context);
@@ -327,6 +329,44 @@ test('system task report appendix contains only approved system reports in the r
   assert.ok(items[0].generated_pdf.length > 0);
   const generated = await PDFDocument.load(items[0].generated_pdf);
   assert.equal(generated.getPageCount(), 1);
+});
+
+test('task-card system report preview uses the activity appendix information-page builder', async () => {
+  let captured;
+  const opened = [];
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts, rgb } },
+    _peL: (english) => english,
+    _peDay: (value) => String(value || ''),
+    _openAttachmentPreviewModal: (...args) => opened.push(args),
+    Blob,
+    URL: { createObjectURL: () => 'blob:task-report' },
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  context._peBuildSystemTaskReportPdf = async (entry, activityTitle) => {
+    captured = { entry, activityTitle };
+    return new Uint8Array([1, 2, 3]);
+  };
+  context.task = { id: 8, title: 'Pour concrete', activity_title: 'Bridge deck', effective_report_mode: 'system' };
+  context.entries = [{
+    id: 42, report_date: '2026-12-10', validation_status: 'approved', weather: 'Sunny',
+    work_done: 'Placed concrete', quantity_done: 12, progress_pct: 35,
+    resources: [{ name: 'Crew', quantity: 4, unit: 'people', hours: 8 }],
+    issues: 'None', delay_cause: '', delay_days: 0, safety_note: 'PPE used', next_plan: 'Cure slab',
+  }];
+  await vm.runInContext(`_wcDownloadTaskPdf(task, entries, [], { onlyEntryId: 42, preview: true })`, context);
+
+  assert.equal(captured.activityTitle, 'Bridge deck');
+  assert.deepEqual({ ...captured.entry }, {
+    task_title: 'Pour concrete', date: '2026-12-10', status: 'Approved', weather: 'Sunny',
+    work_done: 'Placed concrete', quantity: 12, progress_pct: 35,
+    resources: [{ name: 'Crew', quantity: 4, unit: 'people', hours: 8 }],
+    issues: 'None', delay_cause: '', delay_days: 0, delay_note: undefined,
+    safety_note: 'PPE used', next_plan: 'Cure slab',
+  });
+  assert.equal(opened.length, 1);
+  assert.match(opened[0][1], /^Task_Report_8_42_\d{4}-\d{2}-\d{2}\.pdf$/);
 });
 
 test('activity Preview fetches the current-month report and opens the generated PDF directly', async () => {
