@@ -249,6 +249,7 @@ const names = ['_wcFmtDate', '_peDeriveStatus', '_peCertificationPanel', '_peAct
   '_peRecentActivityPhotos', '_peLatestTaskReportItems', '_peChooseActivityReportPackage', '_peActivityReportPackage',
   '_peCurrentMonthPeriod', '_pePreparePeriodActivityReport', '_peSimplePdf',
   '_peDownloadActivityReportPdf', '_peAppendReportPdfs',
+  '_peSimplePdf', '_peInsertActivityReportCover',
   '_supportingAttachmentTypeOptions', '_supportingAttachmentTypeLabel', '_safeHttpsUrl', '_fileDisplayName', '_thumbUrl',
   '_evidenceFileAttrs', '_evidenceFileRowHtml', '_evidencePhotosHtml', '_evidenceFilesHtml', '_peRequestEvidencePickerHtml',
   '_peWorkByTaskHtml', '_wcUpdateSiteEvents', '_wcInitReportWizard'];
@@ -264,7 +265,9 @@ test('activity report download appends selected completed PDFs after its generat
   attachment.addPage();
   const attachmentBytes = await attachment.save();
   const context = {
-    window: { PDFLib: { PDFDocument, StandardFonts } },
+    window: { PDFLib: { PDFDocument, StandardFonts, rgb } },
+    _peL: (english) => english,
+    _peDay: (value) => String(value || ''),
     _safeHttpsUrl: (url) => String(url).startsWith('https://') ? url : null,
     fetch: async () => ({ ok: true, arrayBuffer: async () => attachmentBytes }),
     generatedBytes: attachmentBytes,
@@ -281,6 +284,26 @@ test('activity report download appends selected completed PDFs after its generat
     file_name: 'Generated task report.pdf', generated_pdf: generatedBytes
   }])`, context);
   assert.equal(context.pdfDoc.getPageCount(), 5); // summary, two appendix covers, and two report pages
+});
+
+test('merged activity progress PDFs put a cover before the generated report pages', async () => {
+  const context = {
+    window: { PDFLib: { PDFDocument, StandardFonts, rgb } },
+    _peL: (english) => english,
+    _peDay: (value) => String(value || ''),
+  };
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  context.pdfDoc = await PDFDocument.create();
+  const reportPage = context.pdfDoc.addPage();
+  const coverPage = await vm.runInContext(`_peInsertActivityReportCover(pdfDoc, {
+    reportTitle: 'Activity progress report', activityTitle: 'Foundation'
+  })`, context);
+  assert.equal(context.pdfDoc.getPageCount(), 2);
+  assert.equal(context.pdfDoc.getPage(0), coverPage);
+  assert.equal(context.pdfDoc.getPage(1), reportPage);
+  assert.match(source, /if \(coverData\) await _peInsertActivityReportCover\(doc, coverData\);/);
+  assert.match(source, /const coverPage = await _peInsertActivityReportCover\(pdfDoc/);
 });
 
 test('system task report appendix contains only approved system reports in the requested period', async () => {
