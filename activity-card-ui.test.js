@@ -725,6 +725,17 @@ test('lifecycle request notifications route reviewers to the activity Requests t
   assert.match(dashboard, /type === 'lifecycle-request'[\s\S]*data-pe-tab="requests"/);
 });
 
+test('milestone breakdown requests use the formal letter dialog and consultant-only styled controls', () => {
+  const dashboard = scripts.join('\n');
+  assert.equal((dashboard.match(/_peAskActivityLetter\(\s*'Request activity breakdown'/g) || []).length, 2);
+  assert.match(dashboard, /plainText: true, validationMessage: 'Describe the requested breakdown/);
+  assert.doesNotMatch(dashboard, /prompt\('Describe (the activity )?breakdown/);
+  assert.match(dashboard, /class="sc-btn sc-btn-primary" data-p3-request-breakdown/);
+  assert.match(dashboard, /class="rc-btn rc-btn--sm" data-wf-breakdown/);
+  assert.match(dashboard, /const canManage = card\.viewer_side === 'Consultant'[\s\S]*\$\{canManage \? '<button type="button" class="rc-btn rc-btn--sm rc-btn--warn" data-wf-withdraw-breakdown/);
+  assert.match(dashboard, /options\.validationMessage \|\| 'Please write at least 10 characters/);
+});
+
 test('reopening a linked activity reopens its milestone and protects certified milestone links', () => {
   assert.match(planningRoutes, /certified_progress_pct = LEAST\(certified_progress_pct, GREATEST\(0, COALESCE\(progress_pct, 0\) - 0\.01\)\)/);
   assert.match(planningRoutes, /const milestone = milestoneKind[\s\S]*?await syncMilestone/);
