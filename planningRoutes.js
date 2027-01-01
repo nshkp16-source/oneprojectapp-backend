@@ -728,25 +728,43 @@ function registerActivityRoutes(app, deps) {
         ...item,
         attachments: lifecycleAttachmentsByRequest.get(String(item.id)) || [],
       }));
-      let breakdownRequest = null;
+      let breakdownRequests = [];
       if (viewerSide !== 'Client' && activity.side === 'Contractor' && activity.drives_milestone) {
         const linkedMilestone = activity.baseline_milestone_id
-          ? { kind: 'baseline', id: activity.baseline_milestone_id, column: 'baseline_milestone_id' }
+          ? { kind: 'baseline', id: activity.baseline_milestone_id, column: 'baseline_milestone_id', table: 'milestones' }
           : activity.additional_milestone_id
-            ? { kind: 'additional', id: activity.additional_milestone_id, column: 'additional_milestone_id' }
+            ? { kind: 'additional', id: activity.additional_milestone_id, column: 'additional_milestone_id', table: 'additional_milestones' }
             : null;
         if (linkedMilestone) {
-          breakdownRequest = (await pool.query(
-            `SELECT id, note, requested_at
+          breakdownRequests = (await pool.query(
+            `SELECT id, note, requested_at, status, closed_at, close_reason,
+                    $3::text AS milestone_kind, $2::int AS milestone_id,
+                    (SELECT title FROM ${linkedMilestone.table} WHERE id = $2) AS milestone_title
              FROM milestone_breakdown_requests
-             WHERE project_id = $1 AND ${linkedMilestone.column} = $2 AND status = 'open'
+             WHERE project_id = $1 AND ${linkedMilestone.column} = $2
              ORDER BY requested_at DESC, id DESC
-             LIMIT 1`, [projectId, linkedMilestone.id])).rows[0] || null;
-          if (breakdownRequest) breakdownRequest.milestone_kind = linkedMilestone.kind;
+             LIMIT 20`, [projectId, linkedMilestone.id, linkedMilestone.kind])).rows;
+          if (breakdownRequests.length) {
+            const attachmentRows = (await pool.query(
+              `SELECT id, request_id, file_name, file_url, mime_type, created_at
+               FROM milestone_breakdown_request_attachments
+               WHERE project_id = $1 AND request_id = ANY($2::bigint[])
+               ORDER BY created_at, id`, [projectId, breakdownRequests.map((item) => item.id)])).rows;
+            const attachmentsByRequest = new Map();
+            for (const attachment of attachmentRows) {
+              const key = String(attachment.request_id);
+              if (!attachmentsByRequest.has(key)) attachmentsByRequest.set(key, []);
+              attachmentsByRequest.get(key).push(attachment);
+            }
+            breakdownRequests = breakdownRequests.map((item) => ({
+              ...item,
+              attachments: attachmentsByRequest.get(String(item.id)) || [],
+            }));
+          }
         }
       }
       const changeHistory = (await pool.query(
-        `SELECT id, action, actor_id, actor_role, before_state, after_state, note_html, created_at
+        `SELECT id, request_id, action, actor_id, actor_role, before_state, after_state, note_html, created_at
          FROM activity_change_history
          WHERE activity_id = $1 AND project_id = $2
          ORDER BY created_at DESC, id DESC LIMIT 20`, [activityId, projectId])).rows;
@@ -795,7 +813,8 @@ function registerActivityRoutes(app, deps) {
           && (new Date(activeDeleteNotice.scheduled_at).getTime() <= Date.now())
           && (isActivityCreator(activity, userId, role) || consultantLeader(role))),
         lifecycle_requests: lifecycleRequestsWithAttachments,
-        breakdown_request: breakdownRequest,
+        breakdown_request: breakdownRequests.find((item) => item.status === 'open') || null,
+        breakdown_requests: breakdownRequests,
         change_history: changeHistory,
         viewer_side: viewerSide,
       });
@@ -2360,7 +2379,7 @@ async function milestoneCompletionCheck(db, kind, milestoneId) {
 }
 
 function registerMilestoneRoutes(app, deps) {
-  const { pool, authenticateToken, requireProjectLifecycleWrite, wcSide, isWCLeader } = deps;
+  const { pool, authenticateToken, requireProjectLifecycleWrite, wcSide, isWCLeader, upload } = deps;
   const consultantLeader = (role) => isWCLeader(role) && wcSide(role) === 'Consultant';
 
   async function isMember(projectId, userId, role) {
@@ -2407,12 +2426,15 @@ function registerMilestoneRoutes(app, deps) {
   }
 
   // Consultant asks the contractor to break the work down into more activities.
-  app.post('/api/milestones/:kind/:id/breakdown-request', authenticateToken, requireProjectLifecycleWrite, async (req, res) => {
+  app.post('/api/milestones/:kind/:id/breakdown-request', authenticateToken,
+    upload.array('attachments', 10), requireProjectLifecycleWrite, async (req, res) => {
+    const uploads = createCloudinaryUploadTracker(deps);
     try {
       if (!consultantLeader(req.user.role)) throw new HttpError(403, 'Only consultant leaders and PMs can request a breakdown.');
       const kind = kindOf(req.params.kind);
       const note = String(req.body?.note || '').trim();
-      if (!note) throw new HttpError(400, 'A note is required, for example how the work should be split.');
+      if (!note || note.length > 5000) throw new HttpError(400, 'Write a breakdown request of 1 to 5,000 characters.');
+      if (req.files?.length > 10) throw new HttpError(400, 'Choose no more than 10 supporting files.');
       const out = await withMilestone(req, kind, async (client, ms, projectId, actor) => {
         let row;
         try {
@@ -2420,13 +2442,33 @@ function registerMilestoneRoutes(app, deps) {
             `INSERT INTO milestone_breakdown_requests (project_id, ${fkCol(kind)}, note, requested_by_id, requested_by_role)
              VALUES ($1,$2,$3,$4,$5) RETURNING *`, [projectId, ms.id, note, actor.id, actor.role])).rows[0];
         } catch (err) { if (err.code === '23505') throw new HttpError(409, 'A breakdown request is already open on this milestone.'); throw err; }
+        const attachments = [];
+        for (const file of req.files || []) {
+          const uploaded = await uploads.upload(file.buffer, file.originalname,
+            'milestones/breakdown-requests', file.mimetype);
+          if (!uploaded?.secure_url || !uploaded?.public_id)
+            throw new HttpError(502, 'A breakdown request attachment could not be stored.');
+          attachments.push((await client.query(
+            `INSERT INTO milestone_breakdown_request_attachments
+               (project_id, request_id, file_name, file_id, file_url, mime_type,
+                resource_type, uploaded_by_id, uploaded_by_role)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+             RETURNING id, file_name, file_url, mime_type, created_at`,
+            [projectId, row.id, file.originalname, uploaded.public_id, uploaded.secure_url,
+              file.mimetype || null, uploaded.resource_type || 'raw', actor.id, actor.role])).rows[0]);
+        }
         const progress = await syncMilestone(client, kind, ms.id, actor);
-        return { request: row, milestone: progress, projectId, title: ms.title };
+        return { request: row, attachments, milestone: progress, projectId, title: ms.title };
       });
+      uploads.keepAll();
       await tell(out.projectId, out.request.id, 'milestone_breakdown_request',
-        `The consultant asked for a breakdown of milestone "${out.title}": ${note}`, { id: req.user.user_id, role: req.user.role }, 'Contractor');
-      return res.status(201).json({ success: true, request: out.request, milestone: out.milestone });
-    } catch (err) { return fail(res, err, 'POST breakdown-request:'); }
+        `The consultant asked for a breakdown of milestone "${out.title}": ${note}${out.attachments.length ? ` (${out.attachments.length} supporting file${out.attachments.length === 1 ? '' : 's'} attached)` : ''}`,
+        { id: req.user.user_id, role: req.user.role }, 'Contractor');
+      return res.status(201).json({ success: true, request: out.request, attachments: out.attachments, milestone: out.milestone });
+    } catch (err) {
+      await uploads.discard();
+      return fail(res, err, 'POST breakdown-request:');
+    }
   });
 
   app.put('/api/milestones/:kind/:id/breakdown-request/withdraw', authenticateToken, requireProjectLifecycleWrite, async (req, res) => {

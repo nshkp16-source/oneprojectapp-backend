@@ -9,6 +9,8 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 const html = fs.readFileSync(new URL('../frontend/dashboard.html', import.meta.url), 'utf8');
 const planningRoutes = fs.readFileSync(new URL('./planningRoutes.js', import.meta.url), 'utf8');
 const serverSource = fs.readFileSync(new URL('./server.js', import.meta.url), 'utf8');
+const breakdownAttachmentMigration = fs.readFileSync(
+  new URL('./migrations/2027-01-01-milestone-breakdown-attachments.sql', import.meta.url), 'utf8');
 const scripts = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
 test('dashboard modal markup closes before the main layout and CSS contains no JavaScript', () => {
   const modalStart = html.indexOf('<div id="errorFormModal"');
@@ -656,6 +658,7 @@ test('final certified progress can close the activity and then offer milestone c
 function render(card, viewerRole = 'ConsultantPM', verificationData = { verifications: [], rework: [] }, selectedTab = 'overview') {
   const context = {
     window: { currentUserRole: viewerRole, currentUserId: 8 },
+    safeMeetingRichHtml: (value) => String(value || ''),
     isWCLeader: () => true,
     escapeHtml: (value) => String(value).replace(/[&<>"']/g, (char) => ({
       '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -717,10 +720,14 @@ test('milestone breakdown requests appear as collapsed items in the activity Req
       activity_type: 'quantity', planned_quantity: 200, unit: 'm3',
     },
     tasks: [], progress_reports: [],
-    breakdown_request: {
-      id: 77, milestone_kind: 'baseline',
+    breakdown_requests: [{
+      id: 77, milestone_kind: 'baseline', milestone_id: 3, milestone_title: 'Site preparation', status: 'open',
       note: 'Please split excavation and compaction into separate activities.',
-    },
+      attachments: [{ file_name: 'breakdown-plan.xlsx', file_url: 'https://files.test/breakdown-plan.xlsx' }],
+    }, {
+      id: 76, milestone_kind: 'baseline', milestone_id: 3, milestone_title: 'Site preparation', status: 'resolved',
+      note: 'Earlier breakdown request.', attachments: [],
+    }],
     lifecycle_requests: [{
       id: 78, request_type: 'reopen', status: 'pending', request_note: 'Finish the remaining section.',
       attachments: [],
@@ -731,6 +738,8 @@ test('milestone breakdown requests appear as collapsed items in the activity Req
   assert.match(contractorMarkup, /data-pe-pane="requests" style="display:block;"/);
   assert.match(contractorMarkup, /<details data-pe-breakdown-request="77"/);
   assert.match(contractorMarkup, /Milestone activity breakdown request · Site preparation/);
+  assert.match(contractorMarkup, /download="breakdown-plan\.xlsx"/);
+  assert.match(contractorMarkup, /<details data-pe-breakdown-request="76"/);
   assert.match(contractorMarkup, /<details data-pe-lifecycle-request="78"/);
   assert.doesNotMatch(contractorMarkup, /<details[^>]*open[^>]*data-pe-(?:breakdown|lifecycle)-request/);
   assert.doesNotMatch(contractorMarkup, /data-pe-withdraw-breakdown/);
@@ -740,6 +749,39 @@ test('milestone breakdown requests appear as collapsed items in the activity Req
   assert.match(scripts.join('\n'), /result\.target\.type === 'lifecycle-request' \|\| result\.target\.type === 'breakdown-request'/);
   assert.match(scripts.join('\n'), /data-pe-breakdown-request="\$\{CSS\.escape\(String\(result\.target\.requestId\)\)\}"/);
   assert.match(planningRoutes, /SELECT id, note, requested_at[\s\S]*FROM milestone_breakdown_requests[\s\S]*status = 'open'/);
+});
+
+test('request history stays in the Requests tab after approval and reopen notes leave Overview', () => {
+  const card = {
+    viewer_side: 'Contractor',
+    activity: { id: 45, title: 'Foundation', side: 'Contractor', drives_milestone: true },
+    tasks: [], progress_reports: [],
+    lifecycle_requests: [{
+      id: 88, request_type: 'reopen', status: 'approved', request_note: 'Please reopen the activity.',
+      consultant_note_html: '<p>Finish the remaining section.</p>', attachments: [],
+    }],
+    change_history: [{
+      id: 89, action: 'reopened', actor_role: 'ConsultantPM', note_html: '<p>Finish the remaining section.</p>',
+      created_at: '2027-01-01T14:04:00Z',
+    }],
+  };
+  const markup = render(card, 'ContractorPM', { verifications: [], rework: [] }, 'requests');
+  assert.match(markup, /data-pe-tab="requests" aria-selected="true"/);
+  assert.match(markup, /<details data-pe-lifecycle-request="88"/);
+  assert.match(markup, /<details data-pe-reopen-history="89"/);
+  assert.doesNotMatch(markup, /<details[^>]*open[^>]*data-pe-(?:lifecycle-request|reopen-history)/);
+  const overviewPane = markup.match(/<div data-pe-pane="overview"[^>]*>([\s\S]*?)<\/div>\s*<div data-pe-pane="work"/)?.[1] || '';
+  assert.doesNotMatch(overviewPane, /Finish the remaining section/);
+});
+
+test('activity list marks pending requests and shows one breakdown indicator per milestone group', () => {
+  const start = serverSource.indexOf("app.post('/api/planning-execution'");
+  const end = serverSource.indexOf("app.get('/api/planning-execution'", start);
+  const activityListQuery = serverSource.slice(start, end);
+  assert.match(activityListQuery, /open_lifecycle_request_count/);
+  assert.match(activityListQuery, /has_open_breakdown_request/);
+  assert.match(scripts.join('\n'), /m\.openRequestCount \? `<span class="pe-pill pe-pill--request">/);
+  assert.match(scripts.join('\n'), /items\.some\(item => item\.has_open_breakdown_request\)/);
 });
 
 test('reopening requests accept bounded evidence uploads and return files only to the requester or consultants', () => {
@@ -762,12 +804,23 @@ test('lifecycle request notifications route reviewers to the activity Requests t
 test('milestone breakdown requests use the formal letter dialog and consultant-only styled controls', () => {
   const dashboard = scripts.join('\n');
   assert.equal((dashboard.match(/_peAskActivityLetter\(\s*'Request activity breakdown'/g) || []).length, 2);
-  assert.match(dashboard, /plainText: true, validationMessage: 'Describe the requested breakdown/);
+  assert.equal((dashboard.match(/plainText: true, allowAttachments: true, maxCharacters: 5000,[\s\n]*validationMessage: 'Describe the requested breakdown/g) || []).length, 2);
+  assert.match(dashboard, /request\.attachments\.forEach\(\(file\) => form\.append\('attachments', file\)\)/);
   assert.doesNotMatch(dashboard, /prompt\('Describe (the activity )?breakdown/);
   assert.match(dashboard, /class="rc-btn rc-btn--primary" data-p3-request-breakdown/);
   assert.match(dashboard, /class="rc-btn rc-btn--primary" data-wf-breakdown/);
   assert.match(dashboard, /const canManage = card\.viewer_side === 'Consultant'[\s\S]*\$\{canManage \? '<button type="button" class="rc-btn rc-btn--sm rc-btn--warn" data-wf-withdraw-breakdown/);
   assert.match(dashboard, /options\.validationMessage \|\| 'Please write at least 10 characters/);
+});
+
+test('breakdown request attachments are persisted and shown as download links without preview', () => {
+  assert.match(planningRoutes, /upload\.array\('attachments', 10\), requireProjectLifecycleWrite/);
+  assert.match(planningRoutes, /milestone_breakdown_request_attachments/);
+  assert.match(planningRoutes, /uploaded_by_id, uploaded_by_role/);
+  assert.match(breakdownAttachmentMigration, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(breakdownAttachmentMigration, /REVOKE ALL PRIVILEGES ON TABLE public\.milestone_breakdown_request_attachments FROM PUBLIC/);
+  assert.match(breakdownAttachmentMigration, /request_status IS DISTINCT FROM 'open'/);
+  assert.match(scripts.join('\n'), /lifecycleAttachmentsHtml\(item\.attachments\)/);
 });
 
 test('certified activity deletion requests use the same letter editor instead of a browser prompt', () => {

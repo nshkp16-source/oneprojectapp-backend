@@ -19,7 +19,11 @@ const side = (r) => (r.startsWith('Contractor') ? 'Contractor' : r.startsWith('C
 const deps = {
   pool, authenticateToken: (req, _res, next) => { req.user = JSON.parse(req.headers['x-user']); next(); },
   upload: multer({ storage: multer.memoryStorage() }), requireProjectLifecycleWrite: (_q, _s, n) => n(),
-  scheduleCloudinaryUpload: async () => ({}), wcSide: side, isWCLeader: (r) => side(r) !== null,
+  scheduleCloudinaryUpload: async (_buffer, name) => ({
+    secure_url: `https://files.test/${encodeURIComponent(name)}`,
+    public_id: `test/${Date.now()}-${encodeURIComponent(name)}`,
+    resource_type: 'raw',
+  }), wcSide: side, isWCLeader: (r) => side(r) !== null,
   isProjectMember: async () => true, notify: async (n) => { notes.push(n); }, flowKey: (role, id) => ({ role, id }),
   leadersOf: async (_p, sd) => [{ role: sd === 'Consultant' ? 'ConsultantPM' : 'ContractorPM', id: sd === 'Consultant' ? 8 : 5 }],
 };
@@ -31,6 +35,13 @@ const client = { user_id: 9, role: 'ClientPM' };
 const m = (id) => ({ user_id: id, role: 'TeamMember' });
 async function call(method, path, user, body) {
   const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json', 'x-user': JSON.stringify(user) }, body: JSON.stringify(body) });
+  return { status: r.status, body: await r.json() };
+}
+async function callMultipart(method, path, user, note, files = []) {
+  const form = new FormData();
+  form.append('note', note);
+  files.forEach((file) => form.append('attachments', file.blob, file.name));
+  const r = await fetch(base + path, { method, headers: { 'x-user': JSON.stringify(user) }, body: form });
   return { status: r.status, body: await r.json() };
 }
 const q = async (sql, params) => (await pool.query(sql, params)).rows;
@@ -103,8 +114,12 @@ test('breakdown request: consultant only, caps at 99, one open at a time, withdr
   assert.equal((await call('POST', '/api/milestones/baseline/1/breakdown-request', leader, { note: 'x' })).status, 403);
   assert.equal((await call('POST', '/api/milestones/baseline/1/breakdown-request', cons, {})).status, 400);
   assert.equal((await call('POST', '/api/milestones/baseline/2/breakdown-request', cons, { note: 'x' })).status, 409);   // typed milestone
-  const r = await call('POST', '/api/milestones/baseline/1/breakdown-request', cons, { note: 'Split into excavation, blinding, rebar, pour' });
+  const r = await callMultipart('POST', '/api/milestones/baseline/1/breakdown-request', cons,
+    'Split into excavation, blinding, rebar, pour',
+    [{ name: 'breakdown-schedule.bin', blob: new Blob(['supporting file'], { type: 'application/octet-stream' }) }]);
   assert.equal(r.status, 201, JSON.stringify(r.body));
+  assert.equal(r.body.attachments.length, 1);
+  assert.equal(r.body.attachments[0].file_name, 'breakdown-schedule.bin');
   assert.equal(r.body.milestone.progress_pct, 99);
   assert.equal(Number((await ms()).progress_pct), 99);
   assert.equal((await call('POST', '/api/milestones/baseline/1/breakdown-request', cons, { note: 'again' })).status, 409);

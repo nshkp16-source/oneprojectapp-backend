@@ -9231,7 +9231,16 @@ app.post('/api/planning-execution', authenticateToken, async (req, res) => {
         ), 0) / pe.planned_quantity * 100)::numeric, 1)) ELSE 0 END AS actual_progress,
         (SELECT COUNT(*)
          FROM   planning_execution_tracking t
-         WHERE  t.activity_id = pe.id)                AS tracking_count
+         WHERE  t.activity_id = pe.id)                AS tracking_count,
+        (SELECT COUNT(*)::int
+         FROM activity_lifecycle_requests lr
+         WHERE lr.activity_id = pe.id AND lr.status IN ('pending', 'approved_notice')) AS open_lifecycle_request_count,
+        (pe.side = 'Contractor' AND EXISTS (
+          SELECT 1 FROM milestone_breakdown_requests br
+          WHERE br.status = 'open'
+            AND (br.baseline_milestone_id = pe.baseline_milestone_id
+              OR br.additional_milestone_id = pe.additional_milestone_id)
+        )) AS has_open_breakdown_request
       FROM planning_execution pe
       WHERE pe.project_id = $1
         AND pe.side       = $3
@@ -9268,6 +9277,15 @@ app.get('/api/planning-execution', authenticateToken, async (req, res) => {
              CASE WHEN EXISTS (SELECT 1 FROM workspace_work_center wt WHERE wt.activity_id = pe.id) THEN pe.progress_pct
              ELSE COALESCE((SELECT t.progress_pct FROM planning_execution_tracking t WHERE t.activity_id = pe.id
                             ORDER BY t.report_date DESC, t.created_at DESC LIMIT 1), 0) END AS avg_progress,
+             (SELECT COUNT(*)::int
+              FROM activity_lifecycle_requests lr
+              WHERE lr.activity_id = pe.id AND lr.status IN ('pending', 'approved_notice')) AS open_lifecycle_request_count,
+             (pe.side = 'Contractor' AND EXISTS (
+               SELECT 1 FROM milestone_breakdown_requests br
+               WHERE br.status = 'open'
+                 AND (br.baseline_milestone_id = pe.baseline_milestone_id
+                   OR br.additional_milestone_id = pe.additional_milestone_id)
+             )) AS has_open_breakdown_request,
              LEAST(100, COALESCE((
                SELECT SUM(t.actual_quantity)
                FROM   planning_execution_tracking t

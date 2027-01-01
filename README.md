@@ -44,7 +44,9 @@ This repository contains the backend application and the activity, task, report,
    `migrations/2026-12-15-milestone-driving-activities.sql`, then
    `migrations/2026-12-16-custom-progress-reporting.sql`, then
    `migrations/2026-12-22-activity-period-reports.sql`, then
-   `migrations/2026-12-23-task-report-events.sql`.
+   `migrations/2026-12-23-task-report-events.sql`, then
+   `migrations/2027-01-01-activity-lifecycle-workflow.sql`, then
+   `migrations/2027-01-01-milestone-breakdown-attachments.sql`.
 3. Look at the notice printed by the first migration. It says how many tasks were moved under "General works (migrated)" and how many activities became the percentage type.
 4. Only when the copy looks right, apply the same migration sequence to the real database.
 
@@ -165,6 +167,8 @@ Use the JWT your app issues at login. Replace the ids and tokens.
 - Dashboard task cards, activity workflow controls and notifications are inline in `../frontend/dashboard.html`; frontend hosting and deployment are separate from this backend repository.
 - Task-card links now select and validate same-project tasks, task questions, project records or operational drawing records; internal links open in the current dashboard and respect the viewer's access. Web URLs remain external links. Member card figures use task-wide approved quantity and report totals without exposing other members' report details.
 - Activity-driven milestones show certified activity breakdown, coverage, temporary values and breakdown requests in the schedule detail. Typed progress entry is disabled for those milestones.
+- Certified activity request history stays in the activity Requests tab; milestone breakdown requests and optional supporting files are shown there for linked contractor activities. The activity list marks pending requests and flags a breakdown request once per milestone group.
+- Breakdown-request letters accept up to 10 optional files in any format. They are listed as download links (no in-app preview) and are retained with the request history.
 
 ## Not built yet
 
