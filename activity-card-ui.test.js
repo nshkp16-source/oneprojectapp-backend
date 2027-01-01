@@ -724,6 +724,12 @@ test('lifecycle request notifications route reviewers to the activity Requests t
   assert.match(dashboard, /type === 'lifecycle-request'[\s\S]*data-pe-tab="requests"/);
 });
 
+test('reopening approval collects one required instructions note without a second prompt', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /if \(decision === 'approve' && type === 'reopen'\) \{\s*noteHtml = await _peAskActivityLetter/);
+  assert.match(dashboard, /const decisionNote = decision === 'approve' && type === 'reopen' \? ''\s*: \(window\.prompt/);
+});
+
 test('activity tabs expose Verify only for milestone-driving activity with a pending request', () => {
   const linkedCard = {
     viewer_side: 'Consultant',
