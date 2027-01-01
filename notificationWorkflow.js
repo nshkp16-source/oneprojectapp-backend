@@ -44,6 +44,22 @@ async function resolveNotificationTarget({ pool, projectId, entityType, entityId
     return permitted ? { tab: 'work-center', recordId: row.task_id, type: 'query' } : null;
   }
 
+  if (entityType === 'activity_lifecycle_request') {
+    const row = (await pool.query(
+      `SELECT r.activity_id, r.requested_by_id, r.requested_by_role, pe.side
+       FROM activity_lifecycle_requests r
+       JOIN planning_execution pe ON pe.id = r.activity_id AND pe.project_id = r.project_id
+       WHERE r.id = $1 AND r.project_id = $2`, [entityId, projectId],
+    )).rows[0];
+    if (!row) return null;
+    const permitted = viewerSide === 'Consultant'
+      || (String(row.requested_by_id) === String(userId) && row.requested_by_role === role);
+    return permitted ? {
+      tab: 'planning-execution', type: 'lifecycle-request',
+      recordId: row.activity_id, requestId: Number(entityId), side: row.side,
+    } : null;
+  }
+
   if (entityType === 'activity_verification') {
     const row = (await pool.query(
       `SELECT v.activity_id, pe.side

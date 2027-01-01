@@ -402,13 +402,14 @@ function registerActivityRoutes(app, deps) {
   const legacyFile = (req) => req.files?.linked_file?.[0] || null;
   const consultantLeader = (role) => isWCLeader(role) && wcSide(role) === 'Consultant';
   const certifiedDriver = (row) => drivesMilestone(row) && Number(row.certified_progress_pct) > 0;
-  const notifyLifecycle = async (projectId, entityId, actorId, actorRole, message, emailSubject) => {
+  const notifyLifecycle = async (projectId, entityId, actorId, actorRole, message, emailSubject,
+    entityType = 'activity_lifecycle_requests') => {
     if (!deps.notify || !deps.projectRecipients) return;
     try {
       const recipients = await deps.projectRecipients(projectId);
       if (!recipients.length) return;
       await deps.notify({
-        projectId, entityId, entityType: 'activity_lifecycle_requests',
+        projectId, entityId, entityType,
         message, actorId, actorRole, recipients, email: true, emailSubject,
       });
     } catch (error) {
@@ -1649,7 +1650,8 @@ function registerActivityRoutes(app, deps) {
       uploads.keepAll();
       await notifyLifecycle(projectId, request.id, userId, role,
         `${role} requested ${requestType === 'delete' ? 'deletion' : 'reopening'} of certified activity "${activity.title}": ${note}`,
-        requestType === 'delete' ? 'Activity deletion requested' : 'Activity reopening requested');
+        requestType === 'delete' ? 'Activity deletion requested' : 'Activity reopening requested',
+        'activity_lifecycle_request');
       return res.status(201).json({ success: true, request: { ...request, attachments } });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});
@@ -1768,7 +1770,7 @@ function registerActivityRoutes(app, deps) {
           : `Consultant reopened "${activity.title}" and recorded instructions about unfinished work.`;
       await notifyLifecycle(projectId, requestId, userId, role, message,
         decision === 'reject' ? 'Activity request declined' : request.request_type === 'delete'
-          ? 'Activity deletion approved' : 'Activity reopened');
+          ? 'Activity deletion approved' : 'Activity reopened', 'activity_lifecycle_request');
       return res.json({ success: true, request: updatedRequest, activity: updatedActivity });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});
@@ -1801,7 +1803,7 @@ function registerActivityRoutes(app, deps) {
       await client.query('COMMIT');
       await notifyLifecycle(projectId, requestId, userId, role,
         `Consultant cancelled the scheduled deletion of "${request.title}".`,
-        'Activity deletion cancelled');
+        'Activity deletion cancelled', 'activity_lifecycle_request');
       return res.json({ success: true });
     } catch (error) {
       if (client) await client.query('ROLLBACK').catch(() => {});

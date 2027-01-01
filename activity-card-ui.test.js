@@ -714,6 +714,16 @@ test('reopening requests accept bounded evidence uploads and return files only t
   assert.match(planningRoutes, /Attachments are only supported on reopening requests/);
 });
 
+test('lifecycle request notifications route reviewers to the activity Requests tab', () => {
+  const dashboard = scripts.join('\n');
+  assert.match(dashboard, /'activity_lifecycle_request'/);
+  assert.match(dashboard, /legacyLifecycleRequest = target\?\.entityType === 'activity_lifecycle_requests'/);
+  assert.match(dashboard, /workflowEntityType = legacyLifecycleRequest \? 'activity_lifecycle_request'/);
+  assert.match(dashboard, /sessionStorage\.setItem\(`pe-activity-tab-\$\{activityId\}`, 'requests'\)/);
+  assert.match(dashboard, /data-pe-lifecycle-request="\$\{escapeHtml\(String\(item\.id\)\)\}"/);
+  assert.match(dashboard, /type === 'lifecycle-request'[\s\S]*data-pe-tab="requests"/);
+});
+
 test('activity tabs expose Verify only for milestone-driving activity with a pending request', () => {
   const linkedCard = {
     viewer_side: 'Consultant',

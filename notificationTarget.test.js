@@ -48,6 +48,35 @@ test('a team member cannot open another member work-center notification', async 
   }), null);
 });
 
+test('a consultant lifecycle-request notification opens the parent activity request tab', async () => {
+  const pool = mockPool([{
+    sql: 'FROM activity_lifecycle_requests',
+    rows: [{
+      activity_id: 41, requested_by_id: 5, requested_by_role: 'ContractorPM', side: 'Contractor',
+    }],
+  }]);
+  assert.deepEqual(await resolveNotificationTarget({
+    pool, projectId: 2, entityType: 'activity_lifecycle_request', entityId: 13,
+    userId: 8, role: 'ConsultantPM', viewerSide: 'Consultant',
+  }), {
+    tab: 'planning-execution', type: 'lifecycle-request',
+    recordId: 41, requestId: 13, side: 'Contractor',
+  });
+});
+
+test('only the lifecycle requester and consultants can resolve request notifications', async () => {
+  const pool = mockPool([{
+    sql: 'FROM activity_lifecycle_requests',
+    rows: [{
+      activity_id: 41, requested_by_id: 5, requested_by_role: 'ContractorPM', side: 'Contractor',
+    }],
+  }]);
+  assert.equal(await resolveNotificationTarget({
+    pool, projectId: 2, entityType: 'activity_lifecycle_request', entityId: 13,
+    userId: 6, role: 'ContractorPM', viewerSide: 'Contractor',
+  }), null);
+});
+
 test('a task query notification resolves to its addressed member task', async () => {
   const pool = mockPool([{
     sql: 'FROM work_center_queries',
